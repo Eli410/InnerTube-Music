@@ -1,8 +1,14 @@
 import { Innertube, Platform } from 'youtubei.js/web';
+import { BG } from 'bgutils-js';
 
 const pendingNetwork = new Map();
 const pendingCalls = new Map();
+const pendingPoTokens = new Map();
+const poTokens = new Map();
+const webPoRequestKey = 'O43z0dpjhgX20SCx4KAo';
 let client;
+let poChallengePromise;
+let poTokenQueue = Promise.resolve();
 
 function bytesFromBase64(value) {
   const binary = atob(value);
@@ -35,7 +41,8 @@ function nativeFetch(input, init = {}) {
       url: request.url,
       method: request.method,
       headers,
-      body: body.byteLength ? bodyToBase64(body) : null
+      body: body.byteLength ? bodyToBase64(body) : null,
+      userAgent: navigator.userAgent
     });
   }));
 }
@@ -83,10 +90,94 @@ async function ensureClient() {
       fetch: nativeFetch,
       generate_session_locally: true,
       enable_session_cache: false,
-      client_type: 'ANDROID_MUSIC'
+      client_type: 'ANDROID_MUSIC',
+      user_agent: navigator.userAgent
     });
   }
   return client;
+}
+
+function poConfig(identifier) {
+  return {
+    fetch: nativeFetch,
+    globalObj: globalThis,
+    identifier,
+    requestKey: webPoRequestKey
+  };
+}
+
+async function ensurePoChallenge() {
+  if (!poChallengePromise) {
+    poChallengePromise = (async () => {
+      const challenge = await BG.Challenge.create(poConfig('challenge'));
+      if (!challenge?.program || !challenge.globalName) {
+        throw new Error('YouTube did not return a usable BotGuard challenge');
+      }
+
+      let interpreter = challenge.interpreterJavascript
+        ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
+      if (!interpreter && !globalThis[challenge.globalName]) {
+        let interpreterURL = challenge.interpreterJavascript
+          ?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+        if (interpreterURL?.startsWith('//')) interpreterURL = `https:${interpreterURL}`;
+        if (!interpreterURL) throw new Error('BotGuard challenge did not include its interpreter');
+        const response = await nativeFetch(interpreterURL);
+        if (!response.ok) {
+          throw new Error(`BotGuard interpreter returned HTTP ${response.status}`);
+        }
+        interpreter = await response.text();
+      }
+      if (interpreter) new Function(interpreter)();
+
+      if (!globalThis[challenge.globalName]) {
+        throw new Error('BotGuard interpreter did not initialize');
+      }
+      return challenge;
+    })().catch(error => {
+      poChallengePromise = undefined;
+      throw error;
+    });
+  }
+  return poChallengePromise;
+}
+
+async function mintPoToken(videoId) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const challenge = await ensurePoChallenge();
+      const result = await BG.PoToken.generate({
+        program: challenge.program,
+        globalName: challenge.globalName,
+        bgConfig: poConfig(videoId)
+      });
+      const ttlSeconds = Math.max(60, result.integrityTokenData?.estimatedTtlSecs || 600);
+      poTokens.set(videoId, {
+        value: result.poToken,
+        expiresAt: Date.now() + Math.max(60, ttlSeconds - 60) * 1000
+      });
+      return result.poToken;
+    } catch (error) {
+      lastError = error;
+      poChallengePromise = undefined;
+    }
+  }
+  throw lastError;
+}
+
+function poTokenFor(videoId) {
+  const cached = poTokens.get(videoId);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value);
+  if (pendingPoTokens.has(videoId)) return pendingPoTokens.get(videoId);
+
+  const pending = poTokenQueue.then(() => mintPoToken(videoId));
+  poTokenQueue = pending.catch(() => {});
+  pendingPoTokens.set(videoId, pending);
+  pending.then(
+    () => pendingPoTokens.delete(videoId),
+    () => pendingPoTokens.delete(videoId)
+  );
+  return pending;
 }
 
 async function search(query) {
@@ -103,29 +194,60 @@ async function search(query) {
 }
 
 function playbackUserAgent(yt, client) {
-  if (client === 'IOS') {
-    return 'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)';
+  switch (client) {
+    case 'IOS':
+      return 'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)';
+    case 'ANDROID_VR':
+      return 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+    case 'TV':
+      return 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
+    default:
+      return navigator.userAgent || yt.session.user_agent || '';
   }
-  return yt.session.user_agent || '';
+}
+
+function urlWithPoToken(value, poToken) {
+  if (!poToken || /[?&]pot=/.test(value)) return value;
+  const separator = value.includes('?') ? '&' : '?';
+  return `${value}${separator}pot=${encodeURIComponent(poToken)}`;
 }
 
 async function streams(videoId) {
   const yt = await ensureClient();
   const errors = [];
-  const clients = ['MWEB', 'IOS', 'YTMUSIC'];
+  let poToken;
+  try {
+    poToken = await poTokenFor(videoId);
+  } catch (error) {
+    errors.push(`PO token: ${error?.message || String(error)}`);
+  }
+
+  const hlsClients = ['MWEB', 'IOS', 'YTMUSIC', 'ANDROID_VR', 'TV'];
+  const progressiveClients = poToken ?
+    ['MWEB', 'ANDROID_VR', 'TV', 'IOS', 'YTMUSIC'] :
+    ['ANDROID_VR', 'TV', 'MWEB', 'IOS', 'YTMUSIC'];
   const infoByClient = new Map();
   const candidates = [];
 
+  const infoFor = async playbackClient => {
+    if (infoByClient.has(playbackClient)) return infoByClient.get(playbackClient);
+    const options = playbackClient === 'MWEB' && poToken ?
+      { client: playbackClient, po_token: poToken } :
+      { client: playbackClient };
+    const info = await yt.getBasicInfo(videoId, options);
+    infoByClient.set(playbackClient, info);
+    return info;
+  };
+
   // Prefer YouTube-provided HLS manifests. AVPlayer can consume these directly,
   // so playback starts without downloading a complete MP4 file first.
-  for (const client of clients) {
+  for (const client of hlsClients) {
     try {
-      const info = await yt.getBasicInfo(videoId, { client });
-      infoByClient.set(client, info);
+      const info = await infoFor(client);
       const hlsURL = info.streaming_data?.hls_manifest_url;
       if (hlsURL) {
         candidates.push({
-          url: hlsURL,
+          url: client === 'MWEB' ? urlWithPoToken(hlsURL, poToken) : hlsURL,
           mimeType: 'application/vnd.apple.mpegurl',
           bitrate: 0,
           delivery: 'hls',
@@ -141,11 +263,12 @@ async function streams(videoId) {
   // Ordinary on-demand videos do not always expose HLS. Stream the best MP4
   // audio URL directly as the compatibility fallback; native code no longer
   // downloads the entire file before constructing its AVPlayerItem.
-  for (const client of clients) {
+  for (const client of progressiveClients) {
     try {
-      const info = infoByClient.get(client) || await yt.getBasicInfo(videoId, { client });
+      const info = await infoFor(client);
       const format = info.chooseFormat({ type: 'audio', quality: 'best', format: 'mp4' });
       format.url = await format.decipher(yt.session.player);
+      if (client === 'MWEB') format.url = urlWithPoToken(format.url, poToken);
       if (format?.url && format.mime_type?.startsWith('audio/mp4')) {
         candidates.push({
           url: format.url,

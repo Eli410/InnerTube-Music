@@ -149,6 +149,11 @@ private final class NetworkScriptHandler: NSObject, WKScriptMessageHandler {
                 request.setValue(String(describing: value), forHTTPHeaderField: field)
             }
         }
+        if request.value(forHTTPHeaderField: "User-Agent") == nil,
+           let userAgent = input["userAgent"] as? String,
+           !userAgent.isEmpty {
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
         if let body = input["body"] as? String { request.httpBody = Data(base64Encoded: body) }
 
         let method = request.httpMethod ?? "GET"

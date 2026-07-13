@@ -7,7 +7,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: KPAFTUKTFY
 targets:
   MBMusicPlayer:
     type: application
@@ -26,6 +26,19 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"
+  MBMusicPlayerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: MBMusicPlayerTests
+    dependencies:
+      - target: MBMusicPlayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mb.musicplayer.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MB Music Player.app/MB Music Player"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 schemes:
   MBMusicPlayer:
     build:
@@ -33,5 +46,9 @@ schemes:
         MBMusicPlayer: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - MBMusicPlayerTests
     archive:
       config: Release

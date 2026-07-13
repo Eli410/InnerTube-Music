@@ -56,17 +56,24 @@ for (const client of clients) {
       bitrate: format.bitrate,
       hasURL: Boolean(format.url)
     }));
-    const mediaResponse = await fetch(format.url, {
-      headers: { Range: 'bytes=0-1023' }
-    });
-    console.log(JSON.stringify({
-      client,
-      mediaStatus: mediaResponse.status,
-      contentType: mediaResponse.headers.get('content-type'),
-      contentRange: mediaResponse.headers.get('content-range'),
-      bytes: (await mediaResponse.arrayBuffer()).byteLength
-    }));
-    succeeded = true;
+    const ranges = ['bytes=0-1023'];
+    if ((format.content_length || 0) > 1_049_599) {
+      ranges.push('bytes=1048576-1049599');
+    }
+    let allRangesSucceeded = true;
+    for (const range of ranges) {
+      const mediaResponse = await fetch(format.url, { headers: { Range: range } });
+      console.log(JSON.stringify({
+        client,
+        range,
+        mediaStatus: mediaResponse.status,
+        contentType: mediaResponse.headers.get('content-type'),
+        contentRange: mediaResponse.headers.get('content-range'),
+        bytes: (await mediaResponse.arrayBuffer()).byteLength
+      }));
+      allRangesSucceeded &&= mediaResponse.ok;
+    }
+    succeeded ||= allRangesSucceeded;
   } catch (error) {
     console.log(JSON.stringify({
       client,

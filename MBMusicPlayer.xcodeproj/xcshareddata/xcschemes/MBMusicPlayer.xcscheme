@@ -37,6 +37,17 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "B9AD86D8D7CB43A756FD7E3F"
+               BuildableName = "MBMusicPlayerTests.xctest"
+               BlueprintName = "MBMusicPlayerTests"
+               ReferencedContainer = "container:MBMusicPlayer.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

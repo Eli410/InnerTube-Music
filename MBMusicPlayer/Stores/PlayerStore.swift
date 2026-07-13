@@ -55,6 +55,7 @@ final class PlayerStore: ObservableObject {
     private var activeResourceLoader: ProgressiveMediaResourceLoader?
     private var playbackRequestID = UUID()
     private var wantsPlayback = false
+    private var lastNowPlayingElapsedUpdate = -Double.infinity
 
     init(youtube: YouTubeService) {
         self.youtube = youtube
@@ -192,7 +193,10 @@ final class PlayerStore: ObservableObject {
             ]
             do {
                 let contentLength = try await probe(url: url, stream: stream, headers: headers)
-                Self.logger.info("Using YouTube \(stream.client, privacy: .public) \(stream.delivery.rawValue, privacy: .public) streaming")
+                let isTokenized = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?
+                    .contains(where: { $0.name == "pot" }) == true
+                Self.logger.info("Using YouTube \(stream.client, privacy: .public) \(stream.delivery.rawValue, privacy: .public) streaming; PO token=\(isTokenized, privacy: .public)")
                 let mimeType = stream.mimeType
                     .split(separator: ";", maxSplits: 1)
                     .first
@@ -216,15 +220,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func probe(url: URL, stream: AudioStream, headers: [String: String]) async throws -> Int64 {
-        var request = URLRequest(url: url, timeoutInterval: 30)
-        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-
-        let (data, response) = try await mediaSession.data(for: request)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse else {
-            throw PlaybackPreparationError.invalidStream
-        }
+        let (data, http) = try await probeRange(url: url, headers: headers, start: 0, end: 1_023)
         Self.logger.info("YouTube \(stream.client, privacy: .public) \(stream.delivery.rawValue, privacy: .public) probe returned HTTP \(http.statusCode, privacy: .public)")
         guard (200...299).contains(http.statusCode) else {
             throw PlaybackPreparationError.httpStatus(client: stream.client, status: http.statusCode)
@@ -232,7 +228,56 @@ final class PlayerStore: ObservableObject {
         guard !data.isEmpty else {
             throw PlaybackPreparationError.emptyResponse(client: stream.client)
         }
-        return Self.contentLength(from: http, url: url)
+        let contentLength = Self.contentLength(from: http, url: url)
+
+        // A Google Video URL without the required GVS PO token can serve only
+        // the opening media window and then switch to HTTP 403. Validate a
+        // distant range before handing a progressive URL to AVPlayer.
+        if stream.delivery == .progressive, contentLength > 1_048_576 {
+            let end = contentLength - 1
+            let start = max(1_048_576, end - 1_023)
+            let (coverageData, coverageHTTP) = try await probeRange(
+                url: url,
+                headers: headers,
+                start: start,
+                end: end
+            )
+            Self.logger.info("YouTube \(stream.client, privacy: .public) progressive coverage probe returned HTTP \(coverageHTTP.statusCode, privacy: .public)")
+            guard coverageHTTP.statusCode == 206 else {
+                throw PlaybackPreparationError.httpStatus(
+                    client: stream.client,
+                    status: coverageHTTP.statusCode
+                )
+            }
+            guard !coverageData.isEmpty else {
+                throw PlaybackPreparationError.emptyResponse(client: stream.client)
+            }
+            let expectedContentRange = "bytes \(start)-\(end)/\(contentLength)"
+            guard coverageHTTP.value(forHTTPHeaderField: "Content-Range") == expectedContentRange,
+                  coverageData.count == Int(end - start + 1) else {
+                throw PlaybackPreparationError.invalidStream
+            }
+        }
+
+        return contentLength
+    }
+
+    private func probeRange(
+        url: URL,
+        headers: [String: String],
+        start: Int64,
+        end: Int64
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+
+        let (data, response) = try await mediaSession.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw PlaybackPreparationError.invalidStream
+        }
+        return (data, http)
     }
 
     private static func contentLength(from response: HTTPURLResponse, url: URL) -> Int64 {
@@ -267,13 +312,16 @@ final class PlayerStore: ObservableObject {
             }
             .store(in: &playerObservers)
 
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
             guard let self else { return }
             Task { @MainActor in
                 self.elapsed = time.seconds.isFinite ? time.seconds : 0
                 let itemDuration = self.player.currentItem?.duration.seconds ?? 0
                 self.duration = itemDuration.isFinite ? itemDuration : (self.currentTrack?.duration ?? 0)
-                self.updateNowPlaying()
+                if abs(self.elapsed - self.lastNowPlayingElapsedUpdate) >= 0.5 {
+                    self.lastNowPlayingElapsedUpdate = self.elapsed
+                    self.updateNowPlaying()
+                }
             }
         }
         let endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
