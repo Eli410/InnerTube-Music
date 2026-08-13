@@ -1,7 +1,7 @@
 import { Innertube } from 'youtubei.js';
 
 const query = process.argv.slice(2).join(' ') || 'Chill mix';
-const mode = process.env.MB_CLIENT || 'ANDROID_MUSIC';
+const mode = process.env.INNERTUBE_MUSIC_CLIENT || 'ANDROID_MUSIC';
 
 const tracedFetch = async (input, init) => {
   const request = new Request(input, init);

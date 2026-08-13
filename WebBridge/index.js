@@ -1,14 +1,102 @@
 import { Innertube, Platform } from 'youtubei.js/web';
-import { BG } from 'bgutils-js';
+import { BG, buildURL, getHeaders } from 'bgutils-js';
+import { resolveTrackArtists } from './artist-resolution.js';
+import { AutomixSessionManager } from './automix-session.js';
+import {
+  albumPageMetadata,
+  artistPageMetadata,
+  artistPageSummary,
+  playlistCreatorNames,
+  playlistPageMetadata,
+  playlistTrackArtistOverride,
+  playlistTrackNeedsArtistEnrichment,
+  playlistTrackShouldSearchArtist,
+  playlistSummaries,
+  relevantArtistSummaries,
+  recommendationTracks,
+  trackMetadata
+} from './metadata.js';
+import {
+  normalizeSearchSuggestionQuery,
+  normalizeSearchSuggestions,
+  searchSuggestionKey
+} from './search-suggestions.js';
 
 const pendingNetwork = new Map();
 const pendingCalls = new Map();
-const pendingPoTokens = new Map();
-const poTokens = new Map();
+const pendingSearchSuggestionRequests = new Map();
+const searchSuggestionCache = new Map();
+const searchSuggestionCacheTTL = 5 * 60 * 1000;
+const searchSuggestionCacheLimit = 40;
+const searchCategoryTimeoutMilliseconds = 25_000;
+const playlistContinuationTimeoutMilliseconds = 15_000;
+const playlistArtistSearchTimeoutMilliseconds = 10_000;
+const playlistArtistSearchBatchTimeoutMilliseconds = 15_000;
+const playlistArtistSearchConcurrency = 4;
+const playlistArtistOverrideCacheLimit = 1_000;
+const playlistDetailTrackLimit = 500;
 const webPoRequestKey = 'O43z0dpjhgX20SCx4KAo';
-let client;
-let poChallengePromise;
-let poTokenQueue = Promise.resolve();
+const nativeUserAgents = Object.freeze({
+  IOS: 'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)',
+  ANDROID_VR: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+  TV: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+});
+
+let sessionGeneration = 0;
+
+function newSessionState(visitorData) {
+  return {
+    generation: sessionGeneration,
+    visitorData,
+    client: undefined,
+    clientPromise: undefined,
+    pendingPoTokens: new Map(),
+    poTokens: new Map(),
+    poMinterContext: undefined,
+    poMinterPromise: undefined,
+    poMinterFailure: undefined,
+    poMinterRetryAt: 0,
+    poTokenQueue: Promise.resolve(),
+    playlistArtistOverrides: new Map(),
+    automixSessionManager: undefined
+  };
+}
+
+let sessionState = newSessionState();
+
+class StaleSessionError extends Error {
+  constructor() {
+    super('Playback session was refreshed while this request was running');
+    this.name = 'StaleSessionError';
+  }
+}
+
+class IntegrityTokenUnavailableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'IntegrityTokenUnavailableError';
+  }
+}
+
+function assertCurrentSession(state) {
+  if (state !== sessionState) throw new StaleSessionError();
+}
+
+function shutdownPoContext(context) {
+  if (!context?.botguard) return;
+  context.botguard.shutdown().catch(() => {});
+}
+
+function resetSessionState() {
+  const previous = sessionState;
+  const visitorData = previous.client?.session.context?.client?.visitorData ||
+    previous.poMinterContext?.visitorData ||
+    previous.visitorData;
+  sessionGeneration += 1;
+  sessionState = newSessionState(visitorData);
+  shutdownPoContext(previous.poMinterContext);
+  return sessionState;
+}
 
 function bytesFromBase64(value) {
   const binary = atob(value);
@@ -26,28 +114,80 @@ function bodyToBase64(body) {
   return btoa(binary);
 }
 
+function requestClientName(request, body) {
+  const contentType = request.headers.get('content-type') || '';
+  if (!body.byteLength || !contentType.toLowerCase().includes('json')) return undefined;
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(body));
+    const name = payload?.context?.client?.clientName;
+    return typeof name === 'string' ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function nativeUserAgent(clientName) {
+  switch (clientName) {
+    case 'IOS':
+    case 'iOS':
+      return nativeUserAgents.IOS;
+    case 'ANDROID_VR':
+      return nativeUserAgents.ANDROID_VR;
+    case 'TVHTML5':
+    case 'TV':
+    case 'TVHTML5_SIMPLY':
+    case 'TVHTML5_SIMPLY_EMBEDDED_PLAYER':
+      return nativeUserAgents.TV;
+    default:
+      return undefined;
+  }
+}
+
+function requestUserAgent(request, body) {
+  return nativeUserAgent(requestClientName(request, body)) ||
+    // Web, MWEB, WEB_REMIX (YTMUSIC), ANDROID_MUSIC, and BotGuard
+    // requests must stay coherent with the actual WebKit session.
+    navigator.userAgent || '';
+}
+
+function requestBodyWithUserAgent(request, body, userAgent) {
+  const clientName = requestClientName(request, body);
+  if (!nativeUserAgent(clientName)) return body;
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(body));
+    if (!payload?.context?.client) return body;
+    payload.context.client.userAgent = userAgent;
+    return new TextEncoder().encode(JSON.stringify(payload));
+  } catch {
+    return body;
+  }
+}
+
 function nativeFetch(input, init = {}) {
   // YouTube.js deliberately passes a Request plus an init object containing its
   // finalized context, headers, and body. Rebuilding from both is essential:
   // using the input Request alone drops those overrides and YouTube returns 400.
   const request = new Request(input, init);
   return request.arrayBuffer().then(body => new Promise((resolve, reject) => {
+    const userAgent = requestUserAgent(request, body);
+    const coherentBody = requestBodyWithUserAgent(request, body, userAgent);
     const id = crypto.randomUUID();
     pendingNetwork.set(id, { resolve, reject });
     const headers = {};
     request.headers.forEach((value, key) => { headers[key] = value; });
+    delete headers['content-length'];
     window.webkit.messageHandlers.network.postMessage({
       id,
       url: request.url,
       method: request.method,
       headers,
-      body: body.byteLength ? bodyToBase64(body) : null,
-      userAgent: navigator.userAgent
+      body: coherentBody.byteLength ? bodyToBase64(coherentBody) : null,
+      userAgent
     });
   }));
 }
 
-window.__mbNetworkResponse = (id, response) => {
+window.__innerTubeMusicNetworkResponse = (id, response) => {
   const pending = pendingNetwork.get(id);
   if (!pending) return;
   pendingNetwork.delete(id);
@@ -63,178 +203,844 @@ window.__mbNetworkResponse = (id, response) => {
 
 Platform.shim.eval = async data => new Function(data.output)();
 
-function textValue(value) {
-  if (value == null) return '';
-  if (typeof value === 'string') return value;
-  return value.text || value.toString?.() || '';
-}
-
-function thumbnailURL(item) {
-  const images = item.thumbnails || item.thumbnail?.contents || item.thumbnail || [];
-  const list = Array.isArray(images) ? images : images.contents || [];
-  return list.at(-1)?.url || '';
-}
-
-function artistName(item) {
-  if (item.artists?.length) return item.artists.map(artist => textValue(artist.name)).join(', ');
-  return textValue(item.author?.name || item.author || item.subtitle || 'YouTube Music');
-}
-
-function durationSeconds(item) {
-  return item.duration?.seconds || item.duration_seconds || 0;
-}
-
-async function ensureClient() {
-  if (!client) {
-    client = await Innertube.create({
+function ensureClient(state = sessionState) {
+  assertCurrentSession(state);
+  if (state.client) return Promise.resolve(state.client);
+  if (!state.clientPromise) {
+    const pending = Innertube.create({
       fetch: nativeFetch,
       generate_session_locally: true,
       enable_session_cache: false,
       client_type: 'ANDROID_MUSIC',
-      user_agent: navigator.userAgent
+      user_agent: navigator.userAgent,
+      ...(state.visitorData ? { visitor_data: state.visitorData } : {})
+    }).then(value => {
+      assertCurrentSession(state);
+      state.visitorData = value.session.context?.client?.visitorData || state.visitorData;
+      state.client = value;
+      return value;
     });
+    state.clientPromise = pending;
+    const clearPending = () => {
+      if (state.clientPromise === pending) state.clientPromise = undefined;
+    };
+    pending.then(clearPending, clearPending);
   }
-  return client;
+  return state.clientPromise;
 }
 
-function poConfig(identifier) {
-  return {
-    fetch: nativeFetch,
-    globalObj: globalThis,
-    identifier,
-    requestKey: webPoRequestKey
-  };
-}
-
-async function ensurePoChallenge() {
-  if (!poChallengePromise) {
-    poChallengePromise = (async () => {
-      const challenge = await BG.Challenge.create(poConfig('challenge'));
-      if (!challenge?.program || !challenge.globalName) {
-        throw new Error('YouTube did not return a usable BotGuard challenge');
-      }
-
-      let interpreter = challenge.interpreterJavascript
-        ?.privateDoNotAccessOrElseSafeScriptWrappedValue;
-      if (!interpreter && !globalThis[challenge.globalName]) {
-        let interpreterURL = challenge.interpreterJavascript
-          ?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-        if (interpreterURL?.startsWith('//')) interpreterURL = `https:${interpreterURL}`;
-        if (!interpreterURL) throw new Error('BotGuard challenge did not include its interpreter');
-        const response = await nativeFetch(interpreterURL);
-        if (!response.ok) {
-          throw new Error(`BotGuard interpreter returned HTTP ${response.status}`);
-        }
-        interpreter = await response.text();
-      }
-      if (interpreter) new Function(interpreter)();
-
-      if (!globalThis[challenge.globalName]) {
-        throw new Error('BotGuard interpreter did not initialize');
-      }
-      return challenge;
-    })().catch(error => {
-      poChallengePromise = undefined;
-      throw error;
-    });
-  }
-  return poChallengePromise;
-}
-
-async function mintPoToken(videoId) {
-  let lastError;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const challenge = await ensurePoChallenge();
-      const result = await BG.PoToken.generate({
-        program: challenge.program,
-        globalName: challenge.globalName,
-        bgConfig: poConfig(videoId)
-      });
-      const ttlSeconds = Math.max(60, result.integrityTokenData?.estimatedTtlSecs || 600);
-      poTokens.set(videoId, {
-        value: result.poToken,
-        expiresAt: Date.now() + Math.max(60, ttlSeconds - 60) * 1000
-      });
-      return result.poToken;
-    } catch (error) {
-      lastError = error;
-      poChallengePromise = undefined;
+async function loadPoInterpreter(state, challenge) {
+  assertCurrentSession(state);
+  const resource = challenge.interpreter_url;
+  let interpreter = resource
+    ?.private_do_not_access_or_else_safe_script_wrapped_value;
+  if (!interpreter) {
+    let interpreterURL = resource
+      ?.private_do_not_access_or_else_trusted_resource_url_wrapped_value;
+    if (interpreterURL?.startsWith('//')) interpreterURL = `https:${interpreterURL}`;
+    if (!interpreterURL) throw new Error('BotGuard challenge did not include its interpreter');
+    const response = await nativeFetch(interpreterURL);
+    assertCurrentSession(state);
+    if (!response.ok) {
+      throw new Error(`BotGuard interpreter returned HTTP ${response.status}`);
     }
+    interpreter = await response.text();
+    assertCurrentSession(state);
   }
-  throw lastError;
+  if (interpreter) new Function(interpreter)();
+  if (!globalThis[challenge.global_name]) {
+    throw new Error('BotGuard interpreter did not initialize');
+  }
 }
 
-function poTokenFor(videoId) {
-  const cached = poTokens.get(videoId);
-  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value);
-  if (pendingPoTokens.has(videoId)) return pendingPoTokens.get(videoId);
+async function createPoMinterContext(state, yt) {
+  assertCurrentSession(state);
+  // The legacy Create RPC now returns challenges whose tokens only pass the
+  // first protected media window. Use YouTube's current attestation endpoint
+  // through the same Innertube session that makes the player requests.
+  const attestation = await yt.actions.execute('/att/get', {
+    parse: true,
+    client: 'MWEB',
+    engagementType: 'ENGAGEMENT_TYPE_UNBOUND'
+  });
+  assertCurrentSession(state);
+  const challenge = attestation?.bg_challenge;
+  if (!challenge?.program || !challenge.global_name) {
+    throw new Error('YouTube did not return a usable BotGuard attestation challenge');
+  }
+  await loadPoInterpreter(state, challenge);
 
-  const pending = poTokenQueue.then(() => mintPoToken(videoId));
-  poTokenQueue = pending.catch(() => {});
-  pendingPoTokens.set(videoId, pending);
-  pending.then(
-    () => pendingPoTokens.delete(videoId),
-    () => pendingPoTokens.delete(videoId)
-  );
+  const botguard = await BG.BotGuardClient.create({
+    program: challenge.program,
+    globalName: challenge.global_name,
+    globalObj: globalThis
+  });
+  try {
+    assertCurrentSession(state);
+    const webPoSignalOutput = [];
+    const snapshot = await botguard.snapshot({ webPoSignalOutput });
+    assertCurrentSession(state);
+    const endpointFailures = [];
+    let data;
+    for (const endpoint of [
+      { name: 'WAA', useYouTubeAPI: false },
+      { name: 'YOUTUBE', useYouTubeAPI: true }
+    ]) {
+      try {
+        const response = await nativeFetch(buildURL('GenerateIT', endpoint.useYouTubeAPI), {
+          method: 'POST',
+          headers: getHeaders(),
+          body: JSON.stringify([webPoRequestKey, snapshot])
+        });
+        assertCurrentSession(state);
+        if (!response.ok) {
+          endpointFailures.push(`${endpoint.name} returned HTTP ${response.status}`);
+          continue;
+        }
+
+        const candidate = await response.json();
+        assertCurrentSession(state);
+        if (Array.isArray(candidate) && typeof candidate[0] === 'string' && candidate[0]) {
+          data = candidate;
+          break;
+        }
+        const shape = Array.isArray(candidate) ?
+          `array; length=${candidate.length}; types=${candidate.slice(0, 6).map(value => {
+            if (value === null) return 'null';
+            if (Array.isArray(value)) return 'array';
+            return typeof value;
+          }).join(',')}` :
+          (candidate === null ? 'null' : typeof candidate);
+        endpointFailures.push(`${endpoint.name} response shape=${shape}`);
+      } catch (error) {
+        assertCurrentSession(state);
+        endpointFailures.push(`${endpoint.name} failed: ${safeErrorMessage(error)}`);
+      }
+    }
+    if (!data) {
+      throw new IntegrityTokenUnavailableError(
+        `BotGuard integrity response did not contain a token; ${endpointFailures.join('; ')}`
+      );
+    }
+    const integrityTokenData = {
+      integrityToken: data[0],
+      estimatedTtlSecs: data[1],
+      mintRefreshThreshold: data[2],
+      websafeFallbackToken: data[3]
+    };
+    const minter = await BG.WebPoMinter.create(integrityTokenData, webPoSignalOutput);
+    assertCurrentSession(state);
+    const reportedTTL = Number(integrityTokenData.estimatedTtlSecs);
+    const ttlSeconds = Number.isFinite(reportedTTL) && reportedTTL > 0 ? reportedTTL : 600;
+    const expirySafetySeconds = Math.min(60, Math.max(1, ttlSeconds * 0.1));
+    return {
+      botguard,
+      minter,
+      visitorData: yt.session.context?.client?.visitorData,
+      expiresAt: Date.now() + Math.max(1, ttlSeconds - expirySafetySeconds) * 1000
+    };
+  } catch (error) {
+    await botguard.shutdown().catch(() => {});
+    throw error;
+  }
+}
+
+function ensurePoMinter(state, yt) {
+  assertCurrentSession(state);
+  if (state.poMinterContext?.expiresAt > Date.now()) {
+    return Promise.resolve(state.poMinterContext);
+  }
+  if (state.poMinterFailure && state.poMinterRetryAt > Date.now()) {
+    return Promise.reject(state.poMinterFailure);
+  }
+  state.poMinterFailure = undefined;
+  state.poMinterRetryAt = 0;
+  if (state.poMinterContext) {
+    shutdownPoContext(state.poMinterContext);
+    state.poMinterContext = undefined;
+    state.poTokens.clear();
+  }
+  if (!state.poMinterPromise) {
+    const pending = createPoMinterContext(state, yt)
+      .then(context => {
+        assertCurrentSession(state);
+        state.poMinterContext = context;
+        return context;
+      })
+      .catch(error => {
+        if (state === sessionState && error instanceof IntegrityTokenUnavailableError) {
+          state.poMinterFailure = error;
+          state.poMinterRetryAt = Date.now() + 30_000;
+        }
+        throw error;
+      });
+    state.poMinterPromise = pending;
+    const clearPending = () => {
+      if (state.poMinterPromise === pending) state.poMinterPromise = undefined;
+    };
+    pending.then(clearPending, clearPending);
+  }
+  return state.poMinterPromise;
+}
+
+function enqueuePoMint(state, task) {
+  assertCurrentSession(state);
+  const pending = state.poTokenQueue.then(async () => {
+    assertCurrentSession(state);
+    return task();
+  });
+  state.poTokenQueue = pending.catch(() => {});
   return pending;
 }
 
+async function mintCachedPoToken(state, yt, binding, cacheKey) {
+  const context = await ensurePoMinter(state, yt);
+  const value = await context.minter.mintAsWebsafeString(binding);
+  assertCurrentSession(state);
+  state.poTokens.set(cacheKey, { value, expiresAt: context.expiresAt });
+  return value;
+}
+
+function poTokenFor(state, yt, binding, cacheKey = binding) {
+  assertCurrentSession(state);
+  const cached = state.poTokens.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.value);
+  if (cached) state.poTokens.delete(cacheKey);
+  if (state.pendingPoTokens.has(cacheKey)) return state.pendingPoTokens.get(cacheKey);
+
+  const pending = enqueuePoMint(
+    state,
+    () => mintCachedPoToken(state, yt, binding, cacheKey)
+  );
+  state.pendingPoTokens.set(cacheKey, pending);
+  const clearPending = () => {
+    if (state.pendingPoTokens.get(cacheKey) === pending) {
+      state.pendingPoTokens.delete(cacheKey);
+    }
+  };
+  pending.then(clearPending, clearPending);
+  return pending;
+}
+
+function freshPlayerPoToken(state, yt, videoId) {
+  return enqueuePoMint(state, async () => {
+    const context = await ensurePoMinter(state, yt);
+    const value = await context.minter.mintAsWebsafeString(videoId);
+    assertCurrentSession(state);
+    return value;
+  });
+}
+
+async function preparePlayback() {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const context = await ensurePoMinter(state, yt);
+  assertCurrentSession(state);
+
+  // Pre-mint the reusable visitor/session variant when the current rollout
+  // accepts one. Per-video GVS and player tokens are still minted in streams().
+  const visitorData = context.visitorData;
+  if (visitorData) {
+    await poTokenFor(state, yt, visitorData, 'gvs-session');
+    assertCurrentSession(state);
+  }
+
+  return {
+    generation: state.generation,
+    sessionTokenReady: Boolean(visitorData)
+  };
+}
+
 async function search(query) {
-  const yt = await ensureClient();
-  const page = await yt.music.search(query, { type: 'song' });
-  const items = page.songs?.contents || page.contents || [];
-  return Array.from(items).map(item => ({
-    id: item.id || item.video_id || item.endpoint?.payload?.videoId,
-    title: textValue(item.title),
-    artist: artistName(item),
-    artworkURL: thumbnailURL(item),
-    duration: durationSeconds(item)
-  })).filter(item => item.id && item.title).slice(0, 30);
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const [songResult, artistResult, playlistResult] = await Promise.allSettled([
+    withDeadline(
+      yt.music.search(query, { type: 'song' }),
+      searchCategoryTimeoutMilliseconds,
+      'Song search'
+    ),
+    withDeadline(
+      yt.music.search(query, { type: 'artist' }),
+      searchCategoryTimeoutMilliseconds,
+      'Artist search'
+    ),
+    withDeadline(
+      yt.music.search(query, { type: 'playlist' }),
+      searchCategoryTimeoutMilliseconds,
+      'Playlist search'
+    )
+  ]);
+  assertCurrentSession(state);
+
+  if (songResult.status === 'rejected') rethrowIfStale(songResult.reason);
+  if (artistResult.status === 'rejected') rethrowIfStale(artistResult.reason);
+  if (playlistResult.status === 'rejected') rethrowIfStale(playlistResult.reason);
+  if (songResult.status === 'rejected' &&
+      artistResult.status === 'rejected' &&
+      playlistResult.status === 'rejected') {
+    throw songResult.reason;
+  }
+
+  const songPage = songResult.status === 'fulfilled' ? songResult.value : undefined;
+  const artistPage = artistResult.status === 'fulfilled' ? artistResult.value : undefined;
+  const playlistPage = playlistResult.status === 'fulfilled'
+    ? playlistResult.value
+    : undefined;
+  const songItems = filteredSearchItems(songPage, 'songs');
+  const artistItems = filteredSearchItems(artistPage, 'artists');
+  const playlistItems = filteredSearchItems(playlistPage, 'playlists');
+  const seenTracks = new Set();
+  const tracks = Array.from(songItems)
+    .map(trackMetadata)
+    .filter(item => {
+      if (!item.id || !item.title || seenTracks.has(item.id)) return false;
+      seenTracks.add(item.id);
+      return true;
+    })
+    .slice(0, 30);
+  return {
+    tracks,
+    artists: relevantArtistSummaries(artistItems, query, 3, tracks),
+    playlists: playlistSummaries(playlistItems).slice(0, 12)
+  };
+}
+
+function filteredSearchItems(page, sectionName) {
+  const namedItems = page?.[sectionName]?.contents;
+  if (namedItems?.length) return namedItems;
+
+  // Filtered search pages contain one primary MusicShelf. Falling back to it
+  // avoids relying on youtubei.js's English-only section-title getters.
+  return Array.from(page?.contents || [])
+    .find(section => section?.contents?.length)
+    ?.contents || [];
+}
+
+function withDeadline(promise, milliseconds, label) {
+  let timeout;
+  const deadline = new Promise((_, reject) => {
+    timeout = setTimeout(
+      () => reject(new Error(`${label} timed out.`)),
+      milliseconds
+    );
+  });
+
+  return Promise.race([promise, deadline])
+    .finally(() => clearTimeout(timeout));
+}
+
+function cachedSearchSuggestions(key) {
+  const cached = searchSuggestionCache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    searchSuggestionCache.delete(key);
+    return undefined;
+  }
+
+  // Refresh insertion order so the bounded map behaves like an LRU cache.
+  searchSuggestionCache.delete(key);
+  searchSuggestionCache.set(key, cached);
+  return cached.value;
+}
+
+function cacheSearchSuggestions(key, value) {
+  searchSuggestionCache.delete(key);
+  searchSuggestionCache.set(key, {
+    value,
+    expiresAt: Date.now() + searchSuggestionCacheTTL
+  });
+  while (searchSuggestionCache.size > searchSuggestionCacheLimit) {
+    const oldestKey = searchSuggestionCache.keys().next().value;
+    searchSuggestionCache.delete(oldestKey);
+  }
+}
+
+async function searchSuggestions(query) {
+  const normalizedQuery = normalizeSearchSuggestionQuery(query);
+  if (Array.from(normalizedQuery).length < 2) return [];
+
+  const key = searchSuggestionKey(normalizedQuery);
+  const cached = cachedSearchSuggestions(key);
+  if (cached) return cached;
+
+  const pending = pendingSearchSuggestionRequests.get(key);
+  if (pending) return pending;
+
+  const request = (async () => {
+    const state = sessionState;
+    const yt = await ensureClient(state);
+    const sections = await yt.music.getSearchSuggestions(normalizedQuery);
+    assertCurrentSession(state);
+    const value = normalizeSearchSuggestions(sections, normalizedQuery, 8);
+    cacheSearchSuggestions(key, value);
+    return value;
+  })();
+  pendingSearchSuggestionRequests.set(key, request);
+
+  try {
+    return await request;
+  } finally {
+    if (pendingSearchSuggestionRequests.get(key) === request) {
+      pendingSearchSuggestionRequests.delete(key);
+    }
+  }
+}
+
+async function artistDetails(artistId, fallbackSubtitle) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const page = await yt.music.getArtist(artistId);
+  assertCurrentSession(state);
+  let expandedPopularSongs = [];
+  try {
+    const allSongs = await page.getAllSongs();
+    assertCurrentSession(state);
+    expandedPopularSongs = allSongs?.contents || [];
+  } catch (error) {
+    rethrowIfStale(error);
+    // Some artist pages do not expose an expanded Top songs endpoint. The
+    // initial artist shelf remains a useful fallback in that case.
+  }
+  return artistPageMetadata(page, artistId, fallbackSubtitle, expandedPopularSongs);
+}
+
+async function albumDetails(albumId, fallback) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const page = await yt.music.getAlbum(albumId);
+  assertCurrentSession(state);
+  return albumPageMetadata(page, albumId, fallback);
+}
+
+async function playlistDetails(playlistId, fallback) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const page = await yt.music.getPlaylist(playlistId);
+  assertCurrentSession(state);
+  const contents = Array.from(page?.contents || []);
+  let continuationPage = page;
+
+  while (continuationPage?.has_continuation &&
+      contents.length < playlistDetailTrackLimit) {
+    try {
+      continuationPage = await withDeadline(
+        continuationPage.getContinuation(),
+        playlistContinuationTimeoutMilliseconds,
+        'Playlist continuation'
+      );
+      assertCurrentSession(state);
+      contents.push(...Array.from(continuationPage?.contents || []));
+    } catch (error) {
+      rethrowIfStale(error);
+      // A partial playlist is still useful when a later continuation is
+      // unavailable. Preserve every page that loaded successfully.
+      break;
+    }
+  }
+
+  const playlistPage = {
+    header: page?.header,
+    background: page?.background,
+    contents: contents.slice(0, playlistDetailTrackLimit)
+  };
+  const detail = playlistPageMetadata(playlistPage, playlistId, fallback);
+  const creatorNames = playlistCreatorNames(playlistPage, fallback);
+  const artistOverrides = await playlistTrackArtistOverrides(
+    yt,
+    playlistPage.contents,
+    state,
+    creatorNames
+  );
+
+  if (!artistOverrides.size) return detail;
+  return {
+    ...detail,
+    tracks: detail.tracks.map(track => ({
+      ...track,
+      ...(artistOverrides.get(track.id) || {})
+    }))
+  };
+}
+
+async function playlistTrackArtistOverrides(yt, items, state, creatorNames) {
+  const unresolved = [];
+  const seenIDs = new Set();
+  const overrides = new Map();
+  const artistOptions = { playlistCreatorNames: creatorNames };
+
+  for (const item of Array.from(items || [])) {
+    const id = item?.id || item?.video_id || item?.endpoint?.payload?.videoId;
+    if (!id ||
+        seenIDs.has(id) ||
+        !playlistTrackNeedsArtistEnrichment(item, artistOptions)) {
+      continue;
+    }
+    seenIDs.add(id);
+
+    const cached = state.playlistArtistOverrides.get(id);
+    if (cached) {
+      state.playlistArtistOverrides.delete(id);
+      state.playlistArtistOverrides.set(id, cached);
+      overrides.set(id, cached);
+      continue;
+    }
+    if (!playlistTrackShouldSearchArtist(item, artistOptions)) continue;
+    unresolved.push(item);
+  }
+
+  if (!unresolved.length) return overrides;
+
+  const batchDeadline = Date.now() + playlistArtistSearchBatchTimeoutMilliseconds;
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < unresolved.length && Date.now() < batchDeadline) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const item = unresolved[index];
+      const id = item?.id || item?.video_id || item?.endpoint?.payload?.videoId;
+      const title = String(item?.title || '').trim();
+      if (!id || !title) continue;
+
+      try {
+        const remainingMilliseconds = batchDeadline - Date.now();
+        if (remainingMilliseconds <= 0) break;
+        const result = await withDeadline(
+          yt.music.search(title, { type: 'song' }),
+          Math.min(
+            playlistArtistSearchTimeoutMilliseconds,
+            remainingMilliseconds
+          ),
+          'Playlist track artist search'
+        );
+        assertCurrentSession(state);
+        const override = playlistTrackArtistOverride(
+          item,
+          filteredSearchItems(result, 'songs'),
+          artistOptions
+        );
+        if (override?.artist && override.artist !== 'Unknown Artist') {
+          overrides.set(id, override);
+          state.playlistArtistOverrides.delete(id);
+          state.playlistArtistOverrides.set(id, override);
+          while (state.playlistArtistOverrides.size >
+              playlistArtistOverrideCacheLimit) {
+            const oldestID = state.playlistArtistOverrides.keys().next().value;
+            state.playlistArtistOverrides.delete(oldestID);
+          }
+        }
+      } catch (error) {
+        rethrowIfStale(error);
+        // Artist enrichment is best-effort. Keep the playable playlist while
+        // leaving an unresolved uploader as Unknown Artist.
+      }
+    }
+  };
+
+  await Promise.all(Array.from(
+    {
+      length: Math.min(playlistArtistSearchConcurrency, unresolved.length)
+    },
+    worker
+  ));
+  assertCurrentSession(state);
+  return overrides;
+}
+
+async function artistPreview(artistId, fallbackName, fallbackArtworkURL) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const page = await yt.music.getArtist(artistId);
+  assertCurrentSession(state);
+  return artistPageSummary(page, artistId, fallbackName, fallbackArtworkURL);
+}
+
+async function trackArtists(payload) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const artists = await resolveTrackArtists(yt, {
+    videoId: payload.videoId,
+    albumId: payload.albumId,
+    title: payload.title,
+    fallbackNames: payload.fallbackNames,
+    fallbackCredits: payload.fallbackCredits,
+    checkState: () => assertCurrentSession(state),
+    rethrowCritical: rethrowIfStale
+  });
+  assertCurrentSession(state);
+  return artists;
+}
+
+async function recommendations(videoId) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const queue = await yt.music.getUpNext(videoId, true);
+  assertCurrentSession(state);
+  return recommendationTracks(queue?.contents, [videoId]).slice(0, 30);
+}
+
+async function playlistRecommendations(videoIds) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  const uniqueVideoIds = Array.from(new Set(
+    Array.from(videoIds || []).filter(value => typeof value === 'string' && value)
+  ));
+  if (!uniqueVideoIds.length) return [];
+
+  const results = new Array(uniqueVideoIds.length);
+  const failures = [];
+  let nextIndex = 0;
+  const worker = async () => {
+    while (nextIndex < uniqueVideoIds.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const seedID = uniqueVideoIds[index];
+      try {
+        const queue = await yt.music.getUpNext(seedID, true);
+        assertCurrentSession(state);
+        results[index] = {
+          seedID,
+          tracks: recommendationTracks(queue?.contents, uniqueVideoIds).slice(0, 30)
+        };
+      } catch (error) {
+        rethrowIfStale(error);
+        failures.push(safeErrorMessage(error));
+      }
+    }
+  };
+
+  const workerCount = Math.min(3, uniqueVideoIds.length);
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  assertCurrentSession(state);
+  const batches = results.filter(result => result?.tracks?.length);
+  if (!batches.length && failures.length) {
+    throw new Error(`Unable to build playlist Automix. ${failures[0]}`);
+  }
+  return batches;
+}
+
+async function automixSessionManager(state) {
+  const yt = await ensureClient(state);
+  assertCurrentSession(state);
+  if (!state.automixSessionManager) {
+    state.automixSessionManager = new AutomixSessionManager(yt, {
+      checkState: () => assertCurrentSession(state),
+      rethrowCritical: rethrowIfStale
+    });
+  }
+  return state.automixSessionManager;
+}
+
+async function startAutomixSession(payload) {
+  const state = sessionState;
+  const manager = await automixSessionManager(state);
+  return manager.startSession(payload);
+}
+
+async function continueAutomixSession(payload) {
+  const state = sessionState;
+  const manager = await automixSessionManager(state);
+  return manager.continueSession(payload);
+}
+
+async function endAutomixSession(payload) {
+  const state = sessionState;
+  const manager = await automixSessionManager(state);
+  return manager.endSession(payload);
 }
 
 function playbackUserAgent(yt, client) {
-  switch (client) {
-    case 'IOS':
-      return 'com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)';
-    case 'ANDROID_VR':
-      return 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
-    case 'TV':
-      return 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
-    default:
-      return navigator.userAgent || yt.session.user_agent || '';
-  }
+  return nativeUserAgents[client] || navigator.userAgent || yt.session.user_agent || '';
 }
 
 function urlWithPoToken(value, poToken) {
-  if (!poToken || /[?&]pot=/.test(value)) return value;
-  const separator = value.includes('?') ? '&' : '?';
-  return `${value}${separator}pot=${encodeURIComponent(poToken)}`;
+  if (!poToken) return value;
+  const url = new URL(value);
+  url.searchParams.set('pot', poToken);
+  return url.toString();
 }
 
-async function streams(videoId) {
-  const yt = await ensureClient();
-  const errors = [];
-  let poToken;
+function safeErrorMessage(error) {
+  const raw = error?.message || String(error) || 'Unknown error';
+  return raw
+    .replace(/\b(?:response\s+|request\s+)?body\b\s*(?::|=|was)\s*[\s\S]*/gi, 'body: [REDACTED]')
+    .replace(/<html\b[\s\S]*/gi, '[RESPONSE REDACTED]')
+    .replace(/\{[\s\S]*\}|\[[\s\S]*\]/g, '[DETAILS REDACTED]')
+    .replace(/https?:\/\/[^\s)]+/gi, '[URL]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/(["']?(?:po[_-]?token|pot|visitor(?:Data|[_-]data)?|x-goog-visitor-id|data[_-]?sync[_-]?id|session[_-]?id|authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|credential|password|sapisid|sid)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1[REDACTED]')
+    .replace(/(^|[^A-Za-z0-9_%.+/=-])[A-Za-z0-9_%.+/=-]{32,}(?=$|[^A-Za-z0-9_%.+/=-])/g, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500) || 'Unknown error';
+}
+
+function rethrowIfStale(error) {
+  if (error instanceof StaleSessionError) throw error;
+}
+
+function newStreamDiagnostics(state) {
+  return {
+    generation: state.generation,
+    po: [],
+    attempts: []
+  };
+}
+
+function isWebPoClient(client) {
+  return client === 'MWEB' || client === 'YTMUSIC';
+}
+
+function mediaTokenVariants(client, poTokens) {
+  if (!isWebPoClient(client)) return [{ binding: undefined, token: undefined }];
+  return [
+    { binding: 'VIDEO', token: poTokens.video },
+    { binding: 'SESSION', token: poTokens.session }
+  ].filter(variant => variant.token);
+}
+
+async function prepareGvsPoTokens(state, yt, videoId, diagnostics) {
+  const tokens = { video: undefined, session: undefined };
+  let context;
   try {
-    poToken = await poTokenFor(videoId);
+    context = await ensurePoMinter(state, yt);
+    diagnostics.po.push({ stage: 'minter', status: 'ready' });
   } catch (error) {
-    errors.push(`PO token: ${error?.message || String(error)}`);
+    rethrowIfStale(error);
+    diagnostics.po.push({
+      stage: 'minter',
+      status: 'failed',
+      error: safeErrorMessage(error)
+    });
+    return tokens;
   }
 
+  try {
+    tokens.video = await poTokenFor(state, yt, videoId, `gvs-video:${videoId}`);
+    diagnostics.po.push({ stage: 'gvs', binding: 'VIDEO', status: 'ready' });
+  } catch (error) {
+    rethrowIfStale(error);
+    diagnostics.po.push({
+      stage: 'gvs',
+      binding: 'VIDEO',
+      status: 'failed',
+      error: safeErrorMessage(error)
+    });
+  }
+
+  const visitorData = context.visitorData;
+  if (!visitorData || visitorData === videoId) {
+    diagnostics.po.push({
+      stage: 'gvs',
+      binding: 'SESSION',
+      status: 'unavailable',
+      reason: 'Session binding is unavailable'
+    });
+    return tokens;
+  }
+
+  try {
+    // This cache is scoped to the generation, so the visitor identifier never
+    // needs to be exposed in a cache key or diagnostic.
+    tokens.session = await poTokenFor(state, yt, visitorData, 'gvs-session');
+    diagnostics.po.push({ stage: 'gvs', binding: 'SESSION', status: 'ready' });
+  } catch (error) {
+    rethrowIfStale(error);
+    diagnostics.po.push({
+      stage: 'gvs',
+      binding: 'SESSION',
+      status: 'failed',
+      error: safeErrorMessage(error)
+    });
+  }
+  return tokens;
+}
+
+function appendCandidate(candidates, diagnostics, candidate, binding) {
+  const candidateIndex = candidates.length;
+  candidates.push(candidate);
+  diagnostics.attempts.push({
+    client: candidate.client.split('-')[0],
+    delivery: candidate.delivery,
+    status: 'candidate',
+    candidateIndex,
+    ...(binding ? { tokenBinding: binding } : {})
+  });
+}
+
+function playbackDuration(info, format) {
+  const formatMilliseconds = Number(format?.approx_duration_ms);
+  if (Number.isFinite(formatMilliseconds) && formatMilliseconds > 0) {
+    return formatMilliseconds / 1000;
+  }
+  const infoSeconds = Number(info?.basic_info?.duration);
+  return Number.isFinite(infoSeconds) && infoSeconds > 0 ? infoSeconds : 0;
+}
+
+function aggregateStreamError(diagnostics) {
+  const details = [];
+  for (const item of diagnostics.po) {
+    if (item.status === 'failed') {
+      const scope = item.binding || item.client;
+      details.push(`PO ${item.stage}${scope ? ` ${scope}` : ''}: ${item.error}`);
+    }
+  }
+  for (const item of diagnostics.attempts) {
+    if (item.status === 'failed') {
+      details.push(`${item.client} ${item.delivery}: ${item.error}`);
+    } else if (item.status === 'skipped' || item.status === 'unavailable') {
+      details.push(`${item.client} ${item.delivery}: ${item.reason}`);
+    }
+  }
+  const unique = Array.from(new Set(details)).slice(0, 10);
+  return new Error(`Unable to resolve audio${unique.length ? `. ${unique.join('; ')}` : ''}`);
+}
+
+async function streams(videoId, forceRefresh = false) {
+  const state = forceRefresh ? resetSessionState() : sessionState;
+  const diagnostics = newStreamDiagnostics(state);
+  const yt = await ensureClient(state);
+  const poTokens = await prepareGvsPoTokens(state, yt, videoId, diagnostics);
+  assertCurrentSession(state);
+
   const hlsClients = ['MWEB', 'IOS', 'YTMUSIC', 'ANDROID_VR', 'TV'];
-  const progressiveClients = poToken ?
-    ['MWEB', 'ANDROID_VR', 'TV', 'IOS', 'YTMUSIC'] :
-    ['ANDROID_VR', 'TV', 'MWEB', 'IOS', 'YTMUSIC'];
+  const progressiveClients = poTokens.video || poTokens.session ?
+    ['MWEB', 'IOS', 'YTMUSIC', 'ANDROID_VR', 'TV'] :
+    ['IOS', 'YTMUSIC', 'MWEB', 'ANDROID_VR', 'TV'];
   const infoByClient = new Map();
   const candidates = [];
 
   const infoFor = async playbackClient => {
     if (infoByClient.has(playbackClient)) return infoByClient.get(playbackClient);
-    const options = playbackClient === 'MWEB' && poToken ?
-      { client: playbackClient, po_token: poToken } :
+    let playerPoToken;
+    if (isWebPoClient(playbackClient)) {
+      try {
+        // Player tokens are content-bound and deliberately never cached. Every
+        // actual player request receives a newly minted token.
+        playerPoToken = await freshPlayerPoToken(state, yt, videoId);
+        diagnostics.po.push({
+          stage: 'player',
+          client: playbackClient,
+          status: 'ready'
+        });
+      } catch (error) {
+        rethrowIfStale(error);
+        const safeError = safeErrorMessage(error);
+        diagnostics.po.push({
+          stage: 'player',
+          client: playbackClient,
+          status: 'failed',
+          error: safeError
+        });
+        throw new Error(`Player PO token failed: ${safeError}`);
+      }
+    }
+    const options = playerPoToken ?
+      { client: playbackClient, po_token: playerPoToken } :
       { client: playbackClient };
+    assertCurrentSession(state);
     const info = await yt.getBasicInfo(videoId, options);
+    assertCurrentSession(state);
     infoByClient.set(playbackClient, info);
     return info;
   };
@@ -242,21 +1048,47 @@ async function streams(videoId) {
   // Prefer YouTube-provided HLS manifests. AVPlayer can consume these directly,
   // so playback starts without downloading a complete MP4 file first.
   for (const client of hlsClients) {
+    const variants = mediaTokenVariants(client, poTokens);
+    if (!variants.length) {
+      diagnostics.attempts.push({
+        client,
+        delivery: 'hls',
+        status: 'skipped',
+        reason: 'No usable GVS PO token'
+      });
+      continue;
+    }
     try {
       const info = await infoFor(client);
       const hlsURL = info.streaming_data?.hls_manifest_url;
       if (hlsURL) {
-        candidates.push({
-          url: client === 'MWEB' ? urlWithPoToken(hlsURL, poToken) : hlsURL,
-          mimeType: 'application/vnd.apple.mpegurl',
-          bitrate: 0,
-          delivery: 'hls',
+        for (const { binding, token } of variants) {
+          appendCandidate(candidates, diagnostics, {
+            url: urlWithPoToken(hlsURL, token),
+            mimeType: 'application/vnd.apple.mpegurl',
+            bitrate: 0,
+            delivery: 'hls',
+            client: binding ? `${client}-${binding}` : client,
+            userAgent: playbackUserAgent(yt, client),
+            duration: playbackDuration(info)
+          }, binding);
+        }
+      } else {
+        diagnostics.attempts.push({
           client,
-          userAgent: playbackUserAgent(yt, client)
+          delivery: 'hls',
+          status: 'unavailable',
+          reason: 'No HLS manifest'
         });
       }
     } catch (error) {
-      errors.push(`${client} HLS: ${error?.message || String(error)}`);
+      rethrowIfStale(error);
+      diagnostics.attempts.push({
+        client,
+        delivery: 'hls',
+        status: 'failed',
+        error: safeErrorMessage(error)
+      });
     }
   }
 
@@ -264,45 +1096,115 @@ async function streams(videoId) {
   // audio URL directly as the compatibility fallback; native code no longer
   // downloads the entire file before constructing its AVPlayerItem.
   for (const client of progressiveClients) {
+    const variants = mediaTokenVariants(client, poTokens);
+    if (!variants.length) {
+      diagnostics.attempts.push({
+        client,
+        delivery: 'progressive',
+        status: 'skipped',
+        reason: 'No usable GVS PO token'
+      });
+      continue;
+    }
     try {
       const info = await infoFor(client);
       const format = info.chooseFormat({ type: 'audio', quality: 'best', format: 'mp4' });
-      format.url = await format.decipher(yt.session.player);
-      if (client === 'MWEB') format.url = urlWithPoToken(format.url, poToken);
-      if (format?.url && format.mime_type?.startsWith('audio/mp4')) {
-        candidates.push({
-          url: format.url,
-          mimeType: format.mime_type || '',
-          bitrate: format.bitrate || 0,
-          delivery: 'progressive',
-          client,
-          userAgent: playbackUserAgent(yt, client)
-        });
+      const formatURL = format ? await format.decipher(yt.session.player) : undefined;
+      assertCurrentSession(state);
+      if (formatURL && format.mime_type?.startsWith('audio/mp4')) {
+        for (const { binding, token } of variants) {
+          appendCandidate(candidates, diagnostics, {
+            url: urlWithPoToken(formatURL, token),
+            mimeType: format.mime_type || '',
+            bitrate: format.bitrate || 0,
+            delivery: 'progressive',
+            client: binding ? `${client}-${binding}` : client,
+            userAgent: playbackUserAgent(yt, client),
+            duration: playbackDuration(info, format)
+          }, binding);
+        }
         continue;
       }
-      errors.push(`${client}: no AVPlayer-compatible MP4 audio stream`);
+      diagnostics.attempts.push({
+        client,
+        delivery: 'progressive',
+        status: 'unavailable',
+        reason: 'No AVPlayer-compatible MP4 audio stream'
+      });
     } catch (error) {
-      errors.push(`${client}: ${error?.message || String(error)}`);
+      rethrowIfStale(error);
+      diagnostics.attempts.push({
+        client,
+        delivery: 'progressive',
+        status: 'failed',
+        error: safeErrorMessage(error)
+      });
     }
   }
-  if (candidates.length) return candidates;
-  throw new Error(`Unable to resolve audio. ${errors.join('; ')}`);
+  assertCurrentSession(state);
+  if (candidates.length) return { streams: candidates, diagnostics };
+  throw aggregateStreamError(diagnostics);
 }
 
-window.__mbInvoke = async (id, method, payload) => {
+window.__innerTubeMusicCancel = id => {
+  const call = pendingCalls.get(id);
+  if (call) call.cancelled = true;
+};
+
+window.__innerTubeMusicInvoke = async (id, method, payload) => {
+  const call = { cancelled: false };
+  pendingCalls.set(id, call);
   try {
-    const value = method === 'search' ? await search(payload.query) :
-      method === 'streams' ? await streams(payload.videoId) :
+    const value = method === 'searchSuggestions' ? await searchSuggestions(payload.query) :
+      method === 'search' ? await search(payload.query) :
+      method === 'artistPreview' ? await artistPreview(
+        payload.artistId,
+        payload.fallbackName,
+        payload.fallbackArtworkURL
+      ) :
+      method === 'artistDetails' ? await artistDetails(payload.artistId, payload.fallbackSubtitle) :
+      method === 'trackArtists' ? await trackArtists(payload) :
+      method === 'albumDetails' ? await albumDetails(payload.albumId, payload.fallback) :
+      method === 'playlistDetails' ? await playlistDetails(payload.playlistId, payload.fallback) :
+      method === 'recommendations' ? await recommendations(payload.videoId) :
+      method === 'playlistRecommendations' ? await playlistRecommendations(payload.videoIds) :
+      method === 'startAutomixSession' ? await startAutomixSession(payload) :
+      method === 'continueAutomixSession' ? await continueAutomixSession(payload) :
+      method === 'endAutomixSession' ? await endAutomixSession(payload) :
+      method === 'preparePlayback' ? await preparePlayback() :
+      method === 'streams' ? await streams(payload.videoId, payload.forceRefresh === true) :
       (() => { throw new Error(`Unknown bridge method: ${method}`); })();
-    window.webkit.messageHandlers.bridge.postMessage({ id, value });
+    if (call.cancelled &&
+        (method === 'startAutomixSession' || method === 'continueAutomixSession') &&
+        typeof value?.sessionID === 'string') {
+      // Automix continuation consumption is stateful. A canceled native call
+      // must not silently advance a session that Swift can still reuse, and a
+      // canceled start must not leave an unreachable session until its TTL.
+      await endAutomixSession({ sessionID: value.sessionID });
+    } else if (!call.cancelled) {
+      window.webkit.messageHandlers.bridge.postMessage({ id, value });
+    }
   } catch (error) {
-    const detail = typeof error?.info === 'string' ? error.info :
-      error?.info ? JSON.stringify(error.info) : '';
-    window.webkit.messageHandlers.bridge.postMessage({
-      id,
-      error: [error?.message || String(error), detail].filter(Boolean).join('\n')
-    });
+    if (!call.cancelled) {
+      window.webkit.messageHandlers.bridge.postMessage({
+        id,
+        error: safeErrorMessage(error)
+      });
+    }
+  } finally {
+    if (pendingCalls.get(id) === call) pendingCalls.delete(id);
   }
 };
 
-window.webkit.messageHandlers.bridge.postMessage({ event: 'ready' });
+let referrerOrigin = '';
+try {
+  referrerOrigin = document.referrer ? new URL(document.referrer).origin : '';
+} catch {
+  referrerOrigin = '';
+}
+window.webkit.messageHandlers.bridge.postMessage({
+  event: 'ready',
+  origin: globalThis.location?.origin || '',
+  referrerOrigin,
+  secureContext: globalThis.isSecureContext === true
+});

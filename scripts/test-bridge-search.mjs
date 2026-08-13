@@ -1,8 +1,32 @@
 import { Innertube, Platform } from 'youtubei.js/web';
 import { writeFileSync } from 'node:fs';
+import { resolveTrackArtists } from '../WebBridge/artist-resolution.js';
+import {
+  artistPageSummary,
+  artistSummaries,
+  playlistPageMetadata,
+  playlistSummaries,
+  relevantArtistSummaries,
+  trackMetadata
+} from '../WebBridge/metadata.js';
+import { normalizeSearchSuggestions } from '../WebBridge/search-suggestions.js';
 
-const query = process.argv.slice(2).join(' ') || 'Chill mix';
+const query = process.argv.slice(2).join(' ') || 'Taylor Swift';
 const requests = [];
+
+const videoMetadata = trackMetadata({
+  id: 'video',
+  title: 'Video result',
+  authors: [{ name: 'Video Artist', channel_id: 'UC-video-artist' }],
+  album: { id: 'MPR-video-album', name: 'Video Album' },
+  thumbnails: []
+});
+if (videoMetadata.artist !== 'Video Artist' ||
+    JSON.stringify(videoMetadata.artistIDs) !== JSON.stringify(['UC-video-artist']) ||
+    videoMetadata.albumID !== 'MPR-video-album' ||
+    videoMetadata.albumName !== 'Video Album') {
+  throw new Error(`Video author metadata was not normalized: ${JSON.stringify(videoMetadata)}`);
+}
 
 // Mirrors the app bridge: materialize the final Request, transfer its body and
 // headers across a boundary, reconstruct it, and perform the native-side fetch.
@@ -17,8 +41,8 @@ const bridgedFetch = async (input, init = {}) => {
     bodyBytes: body.byteLength
   });
 
-  if (process.env.MB_CAPTURE_PATH && request.url.includes('/youtubei/v1/search')) {
-    writeFileSync(process.env.MB_CAPTURE_PATH, JSON.stringify({
+  if (process.env.INNERTUBE_MUSIC_CAPTURE_PATH && request.url.includes('/youtubei/v1/search')) {
+    writeFileSync(process.env.INNERTUBE_MUSIC_CAPTURE_PATH, JSON.stringify({
       url: request.url,
       method: request.method,
       headers,
@@ -45,22 +69,126 @@ const youtube = await Innertube.create({
   retrieve_player: false
 });
 
-const page = await youtube.music.search(query, { type: 'song' });
-const songs = page.songs?.contents || [];
-if (!songs.length) throw new Error('Search returned no songs.');
+const suggestionSections = await youtube.music.getSearchSuggestions(query);
+const suggestions = normalizeSearchSuggestions(suggestionSections, query, 8);
+if (!suggestions.length || new Set(suggestions.map(value => value.toLowerCase())).size !== suggestions.length) {
+  throw new Error(`Search returned no usable suggestions: ${JSON.stringify(suggestions)}`);
+}
 
-const searchRequest = requests.find(request => request.url.includes('/youtubei/v1/search'));
-if (!searchRequest?.contentType?.startsWith('application/json') || !searchRequest.bodyBytes) {
-  throw new Error(`Invalid bridged search request: ${JSON.stringify(searchRequest)}`);
+const [songPage, artistPage, playlistPage] = await Promise.all([
+  youtube.music.search(query, { type: 'song' }),
+  youtube.music.search(query, { type: 'artist' }),
+  youtube.music.search(query, { type: 'playlist' })
+]);
+const searchRequests = requests.filter(request => request.url.includes('/youtubei/v1/search'));
+if (searchRequests.length !== 3 || searchRequests.some(request =>
+  !request.contentType?.startsWith('application/json') || !request.bodyBytes
+)) {
+  throw new Error(`Invalid bridged search requests: ${JSON.stringify(searchRequests)}`);
+}
+
+const songs = songPage.songs?.contents || [];
+if (!songs.length) throw new Error('Search returned no songs.');
+const tracks = songs.map(trackMetadata);
+if (tracks.some(track => !track.artist || track.artist === 'Unknown Artist')) {
+  throw new Error(`Search returned missing artist metadata: ${JSON.stringify(tracks.slice(0, 5))}`);
+}
+const artists = artistSummaries(artistPage.artists?.contents || []);
+if (!artists.length || !artists[0].id.startsWith('UC') || !artists[0].name) {
+  throw new Error(`Search returned no usable artist entities: ${JSON.stringify(artists.slice(0, 5))}`);
+}
+const displayedArtists = relevantArtistSummaries(
+  artistPage.artists?.contents || [],
+  query,
+  3,
+  tracks
+);
+if (!displayedArtists.length || !displayedArtists[0].id.startsWith('UC')) {
+  throw new Error(`Search returned no relevant artist entities: ${JSON.stringify({
+    displayedArtists,
+    artistCandidates: artists.slice(0, 10),
+    tracks: tracks.slice(0, 10)
+  })}`);
+}
+
+const playlists = playlistSummaries(playlistPage.playlists?.contents || []);
+if (!playlists.length ||
+    playlists.some(playlist => !playlist.id || !playlist.title || !playlist.artworkURL)) {
+  throw new Error(`Search returned no usable playlist entities: ${JSON.stringify(playlists.slice(0, 5))}`);
+}
+
+const firstArtistPage = await youtube.music.getArtist(displayedArtists[0].id);
+const openedArtist = artistPageSummary(
+  firstArtistPage,
+  displayedArtists[0].id,
+  displayedArtists[0].name,
+  displayedArtists[0].artworkURL,
+  displayedArtists[0].subtitle
+);
+if (!openedArtist.id || !openedArtist.name) {
+  throw new Error(`Relevant artist result did not open a usable page: ${JSON.stringify(openedArtist)}`);
+}
+
+const firstPlaylistPage = await youtube.music.getPlaylist(playlists[0].id);
+const playlistContents = Array.from(firstPlaylistPage.contents || []);
+let playlistContinuationPage = firstPlaylistPage;
+while (playlistContinuationPage.has_continuation && playlistContents.length < 500) {
+  playlistContinuationPage = await playlistContinuationPage.getContinuation();
+  playlistContents.push(...Array.from(playlistContinuationPage.contents || []));
+}
+const openedPlaylist = playlistPageMetadata(
+  {
+    header: firstPlaylistPage.header,
+    background: firstPlaylistPage.background,
+    contents: playlistContents.slice(0, 500)
+  },
+  playlists[0].id,
+  playlists[0]
+);
+if (!openedPlaylist.id || !openedPlaylist.title || !openedPlaylist.artworkURL ||
+    !openedPlaylist.tracks.length ||
+    openedPlaylist.tracks.some(track => !track.id || !track.title)) {
+  throw new Error(`Relevant playlist result did not open a usable page: ${JSON.stringify(openedPlaylist)}`);
+}
+
+const resolvedTrackArtists = await resolveTrackArtists(youtube, {
+  videoId: tracks[0].id,
+  albumId: tracks[0].albumID,
+  title: tracks[0].title,
+  fallbackNames: tracks[0].artistCredits?.map(credit => credit.name).length
+    ? tracks[0].artistCredits.map(credit => credit.name)
+    : [tracks[0].artist],
+  fallbackCredits: tracks[0].artistCredits
+});
+if (!resolvedTrackArtists.length || !resolvedTrackArtists.every(artist => artist.id.startsWith('UC'))) {
+  throw new Error(`Track artists did not resolve to openable API entities: ${JSON.stringify(resolvedTrackArtists)}`);
+}
+
+const suggestionRequest = requests.find(request =>
+  request.url.includes('/youtubei/v1/music/get_search_suggestions')
+);
+if (!suggestionRequest?.contentType?.startsWith('application/json') || !suggestionRequest.bodyBytes) {
+  throw new Error(`Invalid bridged suggestion request: ${JSON.stringify(suggestionRequest)}`);
 }
 
 console.log(JSON.stringify({
   query,
-  count: songs.length,
-  request: searchRequest,
-  firstResult: {
-    id: songs[0].id,
-    title: songs[0].title,
-    artist: songs[0].artists?.map(artist => artist.name).join(', ')
-  }
+  suggestions,
+  trackCount: songs.length,
+  artistCandidateCount: artists.length,
+  displayedArtistCount: displayedArtists.length,
+  playlistCount: playlists.length,
+  requests: [suggestionRequest, ...searchRequests],
+  firstTrack: tracks[0],
+  firstArtist: displayedArtists[0],
+  firstPlaylist: playlists[0],
+  openedArtist,
+  openedPlaylist: {
+    id: openedPlaylist.id,
+    title: openedPlaylist.title,
+    subtitle: openedPlaylist.subtitle,
+    trackCount: openedPlaylist.tracks.length,
+    firstTrack: openedPlaylist.tracks[0]
+  },
+  resolvedTrackArtists
 }, null, 2));

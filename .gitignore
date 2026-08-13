@@ -1,6 +1,25 @@
+# macOS
 .DS_Store
+
+# Xcode and Swift build output
 DerivedData*/
 build/
-node_modules/
+.build/
 *.xcuserstate
 xcuserdata/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Local environment and signing material
+.env
+.env.*
+!.env.example
+*.cer
+*.mobileprovision
+*.p12
+
+# Discord Social SDK (downloaded separately under its own license)
+DiscordSocialSdk-*.zip
+Vendor/DiscordSocialSDK/

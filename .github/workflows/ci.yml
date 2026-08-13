@@ -1,0 +1,36 @@
+name: Bridge checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    name: Test and verify generated bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run deterministic tests
+        run: npm test
+
+      - name: Rebuild bundled bridge
+        run: npm run build:bridge
+
+      - name: Verify generated bridge is current
+        run: git diff --exit-code -- InnerTubeMusic/Resources/youtube-bridge.js

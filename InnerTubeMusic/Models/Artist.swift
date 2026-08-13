@@ -1,0 +1,145 @@
+import Foundation
+
+struct MusicSearchResults: Decodable, Equatable {
+    let tracks: [Track]
+    let artists: [ArtistSummary]
+    let playlists: [PlaylistSummary]
+
+    static let empty = MusicSearchResults(tracks: [], artists: [], playlists: [])
+
+    var isEmpty: Bool { tracks.isEmpty && artists.isEmpty && playlists.isEmpty }
+
+    init(tracks: [Track], artists: [ArtistSummary], playlists: [PlaylistSummary]) {
+        self.tracks = tracks
+        self.artists = artists
+        self.playlists = playlists
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tracks
+        case artists
+        case playlists
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try container.decodeIfPresent([Track].self, forKey: .tracks) ?? []
+        artists = try container.decodeIfPresent([ArtistSummary].self, forKey: .artists) ?? []
+        playlists = try container.decodeIfPresent([PlaylistSummary].self, forKey: .playlists) ?? []
+    }
+}
+
+enum SearchResultCategory: String, CaseIterable, Identifiable {
+    case all = "All"
+    case songs = "Songs"
+    case artists = "Artists"
+    case playlists = "Playlists"
+
+    var id: String { rawValue }
+
+    var includesSongs: Bool { self == .all || self == .songs }
+    var includesArtists: Bool { self == .all || self == .artists }
+    var includesPlaylists: Bool { self == .playlists }
+
+    func isEmpty(in results: MusicSearchResults) -> Bool {
+        switch self {
+        case .all:
+            results.tracks.isEmpty && results.artists.isEmpty
+        case .songs:
+            results.tracks.isEmpty
+        case .artists:
+            results.artists.isEmpty
+        case .playlists:
+            results.playlists.isEmpty
+        }
+    }
+}
+
+struct ArtistSummary: Identifiable, Codable, Hashable {
+    let id: String
+    let name: String
+    let artworkURL: String
+    let subtitle: String
+
+    var artwork: URL? { URL(string: artworkURL) }
+    var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+}
+
+struct ArtistDetail: Decodable, Equatable {
+    let id: String
+    let name: String
+    let artworkURL: String
+    let subtitle: String
+    let description: String
+    let popularSongs: [Track]
+    let releaseGroups: [ArtistReleaseGroup]
+    let relatedArtists: [ArtistSummary]
+
+    var artwork: URL? { URL(string: artworkURL) }
+    var largeArtwork: URL? { artwork }
+}
+
+struct ArtistReleaseGroup: Identifiable, Codable, Hashable {
+    let title: String
+    let releases: [ArtistRelease]
+
+    var id: String { title }
+}
+
+struct ArtistRelease: Identifiable, Codable, Hashable {
+    let id: String
+    let title: String
+    let artworkURL: String
+    let subtitle: String
+    let year: String?
+
+    var artwork: URL? { URL(string: artworkURL) }
+
+    var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+}
+
+struct AlbumDetail: Decodable, Equatable {
+    let id: String
+    let title: String
+    let artworkURL: String
+    let subtitle: String
+    let year: String?
+    let description: String
+    let artist: ArtistSummary?
+    let tracks: [Track]
+
+    var artwork: URL? { URL(string: artworkURL) }
+    var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+}
+
+struct PlaylistSummary: Identifiable, Codable, Hashable {
+    let id: String
+    let title: String
+    let artworkURL: String
+    let subtitle: String
+
+    var artwork: URL? { URL(string: artworkURL) }
+    var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+}
+
+struct PlaylistDetail: Decodable, Equatable {
+    let id: String
+    let title: String
+    let artworkURL: String
+    let subtitle: String
+    let description: String
+    let tracks: [Track]
+
+    var artwork: URL? { URL(string: artworkURL) }
+    var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+}
+
+private func squareArtworkURL(_ value: String) -> URL? {
+    guard !value.isEmpty else { return nil }
+    let updated = value.replacingOccurrences(
+        of: #"w\d+-h\d+"#,
+        with: "w720-h720",
+        options: .regularExpression
+    )
+    return URL(string: updated)
+}

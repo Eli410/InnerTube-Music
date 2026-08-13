@@ -1,6 +1,6 @@
 import Foundation
 
-let captureURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "/tmp/mb-search-request.json")
+let captureURL = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "/tmp/innertube-music-search-request.json")
 let captureData = try Data(contentsOf: captureURL)
 let capture = try JSONSerialization.jsonObject(with: captureData) as! [String: Any]
 
