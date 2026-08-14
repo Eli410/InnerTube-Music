@@ -97,7 +97,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic.mac
+        PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic
         PRODUCT_MODULE_NAME: InnerTubeMusicMac
         PRODUCT_NAME: "InnerTube Music"
         INFOPLIST_FILE: InnerTubeMusicMac/Info.plist

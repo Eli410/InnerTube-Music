@@ -1078,7 +1078,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.eli.innertubemusic.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eli.innertubemusic;
 				PRODUCT_MODULE_NAME = InnerTubeMusicMac;
 				PRODUCT_NAME = "InnerTube Music";
 				SDKROOT = macosx;
@@ -1158,7 +1158,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.eli.innertubemusic.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = com.eli.innertubemusic;
 				PRODUCT_MODULE_NAME = InnerTubeMusicMac;
 				PRODUCT_NAME = "InnerTube Music";
 				SDKROOT = macosx;
