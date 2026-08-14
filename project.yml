@@ -34,6 +34,15 @@ targets:
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: WidgetKit.framework
+    postBuildScripts:
+      - name: Prepare Discord dSYM
+        script: /bin/sh "$SRCROOT/scripts/prepare-discord-dsym.sh"
+        inputFiles:
+          - $(SRCROOT)/scripts/prepare-discord-dsym.sh
+          - $(SRCROOT)/Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/discord_partner_sdk
+        outputFiles:
+          - $(DWARF_DSYM_FOLDER_PATH)/discord_partner_sdk.framework.dSYM/Contents/Resources/DWARF/discord_partner_sdk
+        basedOnDependencyAnalysis: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic

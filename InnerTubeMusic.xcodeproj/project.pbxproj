@@ -51,12 +51,12 @@
 		5231BF56C3BFC76E3B640C80 /* youtube-bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = A925ECC33645D3426789F893 /* youtube-bridge.js */; };
 		527101DC8EE16712294A85DA /* TVCompanionProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B03AA155FE7CD6F1E504DF22 /* TVCompanionProtocolTests.swift */; };
 		57436B4F1755924DF59EA302 /* AppSettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFCDD5165C6C9C78CE70572A /* AppSettingsStore.swift */; };
-		5859FF03B98D8EF5CCD2DC59 /* InnerTubeMusicIntents.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5B19A3274710F29817682346 /* InnerTubeMusicIntents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5859FF03B98D8EF5CCD2DC59 /* InnerTube Music Intents.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5B19A3274710F29817682346 /* InnerTube Music Intents.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		605069A4C6AD12F623CEB3AD /* TVCompanionProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43284FC6A77E2C3505911B2A /* TVCompanionProtocol.swift */; };
 		6117DBE7C5195D97A165CE0E /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64D6865A3D597DCF3F84E1F2 /* AppDelegate.swift */; };
 		6138422A395DA58DD2EE65A3 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21CF73B1288AFFB3D99D83DE /* PlayerView.swift */; };
 		619CE63C271103D5F09ADC5C /* CarPlay.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8FAB4F77A71929B9D5DA735A /* CarPlay.framework */; };
-		622160B65F60127E86BB97FD /* InnerTubeMusicLyricsWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D3FAC9FC543D9AF3C1DB8A30 /* InnerTubeMusicLyricsWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		622160B65F60127E86BB97FD /* InnerTube Music Lyrics Widget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D3FAC9FC543D9AF3C1DB8A30 /* InnerTube Music Lyrics Widget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		64313980E7931B8AC1B84E91 /* TVCompanionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F262D8D04E0D041AB3A0C3A1 /* TVCompanionStore.swift */; };
 		65C24DEF054D01E435340101 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CC2637E58AE5771C97A132E8 /* Security.framework */; };
 		717BE2D31F49E814A46F12A2 /* ListeningHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C29958437E190B5B66F5A006 /* ListeningHistoryStore.swift */; };
@@ -158,8 +158,8 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				5859FF03B98D8EF5CCD2DC59 /* InnerTubeMusicIntents.appex in Embed Foundation Extensions */,
-				622160B65F60127E86BB97FD /* InnerTubeMusicLyricsWidget.appex in Embed Foundation Extensions */,
+				5859FF03B98D8EF5CCD2DC59 /* InnerTube Music Intents.appex in Embed Foundation Extensions */,
+				622160B65F60127E86BB97FD /* InnerTube Music Lyrics Widget.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -189,7 +189,7 @@
 		08A2E013B8F0C0BCCE3E77AD /* TVQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVQueueView.swift; sourceTree = "<group>"; };
 		0914C639728D0685D48BF093 /* InnerTubeMusic.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = InnerTubeMusic.entitlements; sourceTree = "<group>"; };
 		09C0C83212A0407536D4C86C /* MacAppServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAppServices.swift; sourceTree = "<group>"; };
-		135AA0735BFBE9B1DC5C9CE7 /* InnerTubeMusicTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = InnerTubeMusicTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		135AA0735BFBE9B1DC5C9CE7 /* InnerTubeMusicTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; name = InnerTubeMusicTV.app; path = "InnerTube Music.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		164FBF99922BD9993F2C2C2D /* PlaybackHabitStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackHabitStoreTests.swift; sourceTree = "<group>"; };
 		1779D27706C103EBC803084D /* LyricsWidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsWidgetSnapshot.swift; sourceTree = "<group>"; };
 		197F37A2A2337620999068CC /* DiscordActivityPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscordActivityPayload.swift; sourceTree = "<group>"; };
@@ -216,7 +216,7 @@
 		4DE15B60845DF83FC302583B /* PlayerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerStore.swift; sourceTree = "<group>"; };
 		5344BB6D554ADDE9AFD45A4B /* TVCompanionServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVCompanionServer.swift; sourceTree = "<group>"; };
 		57914812DB8905C5F4757C4D /* MacPlayerBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPlayerBar.swift; sourceTree = "<group>"; };
-		5B19A3274710F29817682346 /* InnerTubeMusicIntents.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = InnerTubeMusicIntents.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		5B19A3274710F29817682346 /* InnerTube Music Intents.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "InnerTube Music Intents.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		613496809DE45C0E88FC81F8 /* AppServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppServices.swift; sourceTree = "<group>"; };
 		61B42618EC074874F8C0585D /* PlaylistView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistView.swift; sourceTree = "<group>"; };
 		64D6865A3D597DCF3F84E1F2 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -232,7 +232,7 @@
 		76DFFB2225DC6057617855B1 /* Track.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Track.swift; sourceTree = "<group>"; };
 		77FCA081A86E5605B6D64F28 /* AutomixSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomixSelectionTests.swift; sourceTree = "<group>"; };
 		7A992A7C2EEA109293C969B9 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
-		7C82F3300F1FA0EE7B6A9CA3 /* InnerTubeMusic.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = InnerTubeMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7C82F3300F1FA0EE7B6A9CA3 /* InnerTube Music.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "InnerTube Music.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		7FCC98EE8B7E029C66BE94FE /* License-Notices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "License-Notices.txt"; sourceTree = "<group>"; };
 		8022065216185DA9168C016D /* DiscordCredentialsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscordCredentialsStore.swift; sourceTree = "<group>"; };
 		8037884F044BFD58A5F99AC2 /* Artist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Artist.swift; sourceTree = "<group>"; };
@@ -244,7 +244,7 @@
 		A925ECC33645D3426789F893 /* youtube-bridge.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "youtube-bridge.js"; sourceTree = "<group>"; };
 		AB55194C5B4BDE46BF58FEF5 /* LyricsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsStore.swift; sourceTree = "<group>"; };
 		B03AA155FE7CD6F1E504DF22 /* TVCompanionProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVCompanionProtocolTests.swift; sourceTree = "<group>"; };
-		B1CBE9A3BFD53B639B467B22 /* InnerTubeMusicMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = InnerTubeMusicMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B1CBE9A3BFD53B639B467B22 /* InnerTubeMusicMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; name = InnerTubeMusicMac.app; path = "InnerTube Music.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		B302F6886EA9550998216AE3 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
 		B727A1415C4B95527C475CFF /* MacNowPlayingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacNowPlayingView.swift; sourceTree = "<group>"; };
 		B738F0A7F99367ED4B036D81 /* YouTubeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeService.swift; sourceTree = "<group>"; };
@@ -257,7 +257,7 @@
 		CBB8ED73DE2F50065D29EFDC /* LyricsWidgetStatePublisher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsWidgetStatePublisher.swift; sourceTree = "<group>"; };
 		CC2637E58AE5771C97A132E8 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		D111028D21FB9AA0EA56C208 /* InnerTubeMusicApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InnerTubeMusicApp.swift; sourceTree = "<group>"; };
-		D3FAC9FC543D9AF3C1DB8A30 /* InnerTubeMusicLyricsWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = InnerTubeMusicLyricsWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		D3FAC9FC543D9AF3C1DB8A30 /* InnerTube Music Lyrics Widget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = "InnerTube Music Lyrics Widget.appex"; sourceTree = BUILT_PRODUCTS_DIR; };
 		D61AFBAE0629532BF26F2609 /* MacTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacTheme.swift; sourceTree = "<group>"; };
 		D6646E2E42F2DCCE55F2A534 /* AutomixSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomixSelection.swift; sourceTree = "<group>"; };
 		D69AD45A63A94217AB26FDED /* HomeRecommendationsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeRecommendationsStore.swift; sourceTree = "<group>"; };
@@ -585,9 +585,9 @@
 		DF83A3B114A645208983723A /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				7C82F3300F1FA0EE7B6A9CA3 /* InnerTubeMusic.app */,
-				5B19A3274710F29817682346 /* InnerTubeMusicIntents.appex */,
-				D3FAC9FC543D9AF3C1DB8A30 /* InnerTubeMusicLyricsWidget.appex */,
+				7C82F3300F1FA0EE7B6A9CA3 /* InnerTube Music.app */,
+				5B19A3274710F29817682346 /* InnerTube Music Intents.appex */,
+				D3FAC9FC543D9AF3C1DB8A30 /* InnerTube Music Lyrics Widget.appex */,
 				B1CBE9A3BFD53B639B467B22 /* InnerTubeMusicMac.app */,
 				D9CFAA42DFDB92AD19E7C4C3 /* InnerTubeMusicTests.xctest */,
 				135AA0735BFBE9B1DC5C9CE7 /* InnerTubeMusicTV.app */,
@@ -672,6 +672,7 @@
 				C69A5FD8BACE58224C469051 /* Frameworks */,
 				369F1E9B8AD9E3A844593505 /* Embed Foundation Extensions */,
 				D43AC82A5FFEB5338CEEAA6A /* Embed Frameworks */,
+				7C63152365C80AD275167A50 /* Prepare Discord dSYM */,
 			);
 			buildRules = (
 			);
@@ -683,7 +684,7 @@
 			packageProductDependencies = (
 			);
 			productName = InnerTubeMusic;
-			productReference = 7C82F3300F1FA0EE7B6A9CA3 /* InnerTubeMusic.app */;
+			productReference = 7C82F3300F1FA0EE7B6A9CA3 /* InnerTube Music.app */;
 			productType = "com.apple.product-type.application";
 		};
 		48CE04FA5E4AD1FBAC62428C /* InnerTubeMusicTV */ = {
@@ -738,7 +739,7 @@
 			packageProductDependencies = (
 			);
 			productName = InnerTubeMusicIntents;
-			productReference = 5B19A3274710F29817682346 /* InnerTubeMusicIntents.appex */;
+			productReference = 5B19A3274710F29817682346 /* InnerTube Music Intents.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 		D030203AA5E25F96AD85CDA3 /* InnerTubeMusicLyricsWidget */ = {
@@ -756,7 +757,7 @@
 			packageProductDependencies = (
 			);
 			productName = InnerTubeMusicLyricsWidget;
-			productReference = D3FAC9FC543D9AF3C1DB8A30 /* InnerTubeMusicLyricsWidget.appex */;
+			productReference = D3FAC9FC543D9AF3C1DB8A30 /* InnerTube Music Lyrics Widget.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
@@ -840,6 +841,30 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		7C63152365C80AD275167A50 /* Prepare Discord dSYM */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/scripts/prepare-discord-dsym.sh",
+				"$(SRCROOT)/Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/discord_partner_sdk",
+			);
+			name = "Prepare Discord dSYM";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DWARF_DSYM_FOLDER_PATH)/discord_partner_sdk.framework.dSYM/Contents/Resources/DWARF/discord_partner_sdk",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$SRCROOT/scripts/prepare-discord-dsym.sh\"";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		6E43CF62B565394D8B9E0691 /* Sources */ = {
@@ -1129,6 +1154,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicLyricsWidget/InnerTubeMusicLyricsWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicLyricsWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1191,6 +1217,7 @@
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusic/InnerTubeMusic.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1234,6 +1261,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicLyricsWidget/InnerTubeMusicLyricsWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicLyricsWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1314,6 +1342,7 @@
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusic/InnerTubeMusic.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1339,6 +1368,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicIntents/InnerTubeMusicIntents.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicIntents/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1360,6 +1390,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicIntents/InnerTubeMusicIntents.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicIntents/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
