@@ -29,28 +29,38 @@ A native SwiftUI music player that searches YouTube Music and resolves audio str
 
 ## Open and run
 
-Requirements: Xcode 26+, Node.js 18+, npm, and XcodeGen.
+Requirements: Xcode 26+ with its Metal Toolchain component, iOS 18+ for the iPhone app, Node.js 18+, npm, and XcodeGen.
 
 ```sh
 npm ci
 npm run build:bridge
-xcodegen generate
+npm run generate:xcode
 open InnerTubeMusic.xcodeproj
 ```
 
-The generated Xcode project is committed for convenience. Regenerate it after changing `project.yml`, adding source files, or installing the Discord framework described below. Select your own signing team in each target you build; no developer team or provisioning profile is stored in the repository.
+The generated Xcode project is committed for convenience. Regenerate it after changing `project.yml` or adding source files. The iPhone app and its embedded extensions use development team `KPAFTUKTFY`; if your Apple account differs, update `DEVELOPMENT_TEAM` for all three targets in `project.yml`, regenerate, and select the same team in Xcode.
 
 The rebranded targets use `com.eli.innertubemusic` for iOS and tvOS, with `.mac`, `.intents`, and `.tests` variants. Create or refresh the matching App IDs and provisioning profiles before installing signed builds.
 
+### Vocal Mix
+
+Vocal Mix performs buffered source separation on the iPhone, then plays an accompaniment path and a complementary vocal/residual path so the vocal level can be reduced while preserving the backing track. It runs all four Open-Unmix stem models with Wiener refinement, then builds the accompaniment from drums, bass, and other. At 100%, the two paths reconstruct the original mix exactly. The first use downloads about 140 MB of model weights. Playback begins after the app has separated enough audio to maintain a lead, so the initial preparation time depends on the device and track.
+
+The feature requires iOS 18 and a progressive audio stream. It is hidden in iOS Simulator builds because MLX's source-separation path is unsupported there; use a physical iPhone or iPad to test the complete pipeline. If a track is available only as HLS, or four-stem preparation cannot maintain its buffer, the app falls back to normal playback. On-device separation speed varies by hardware and thermal state.
+
+Speech-Swift uses MLX Metal shaders. Install Xcode's Metal Toolchain component before building the iPhone target (`xcodebuild -downloadComponent MetalToolchain` is the command-line equivalent).
+
+Use Vocal Mix only with media that you or the app are authorized to download, process, and modify. The feature does not grant rights to YouTube-hosted audio or override service terms, content-owner rights, or distribution requirements.
+
 ### Discord activity setup
 
-Discord integration uses the native Discord Social SDK and is off until the user links an account from Settings. The downloaded SDK archive is intentionally not committed. From the archive, copy the release framework to:
+Discord integration uses the native Discord Social SDK and is off until the user links an account from Settings. The downloaded SDK archive is intentionally not committed. Builds without it remain usable and show Discord as unavailable. Download the iOS SDK from the Discord Developer Portal, then copy the release framework to:
 
 ```text
 Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework
 ```
 
-Keep Discord's `License-Notices.txt` with the local framework, then run `xcodegen generate`. The release framework supports arm64 iOS devices and arm64 iOS simulators; the project therefore excludes the x86_64 simulator architecture.
+Keep Discord's nonempty `License-Notices.txt` with the local framework, then run `ENABLE_DISCORD_SDK=1 npm run generate:xcode`. The opt-in wrapper validates both arm64 iOS device and simulator slices before linking the SDK. Plain `npm run generate:xcode` always produces the portable build without Discord and never treats an empty placeholder directory as an XCFramework.
 
 The Discord developer application must be a **Public Client** and must register this exact OAuth redirect:
 

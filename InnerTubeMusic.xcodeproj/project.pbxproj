@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0026A84A36F134C11271BBD5 /* VocalMixPhase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27055B6D3C907434C53C56B8 /* VocalMixPhase.swift */; };
+		0397C768A5D01D263DFA83B7 /* VocalMixStemComposerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A082C407ACA75233E2602D0 /* VocalMixStemComposerTests.swift */; };
 		0537AD8D9BBF20760AFD821D /* AutomixSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6646E2E42F2DCCE55F2A534 /* AutomixSelection.swift */; };
 		091050FC9E7E9C68F79FBAF8 /* ArtistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 693C53E524FB240DAEDB03CA /* ArtistView.swift */; };
 		0BA3A7472311ED4E0064515E /* LyricsWidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1779D27706C103EBC803084D /* LyricsWidgetSnapshot.swift */; };
@@ -59,17 +61,17 @@
 		622160B65F60127E86BB97FD /* InnerTubeMusicLyricsWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D3FAC9FC543D9AF3C1DB8A30 /* InnerTubeMusicLyricsWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		64313980E7931B8AC1B84E91 /* TVCompanionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F262D8D04E0D041AB3A0C3A1 /* TVCompanionStore.swift */; };
 		65C24DEF054D01E435340101 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CC2637E58AE5771C97A132E8 /* Security.framework */; };
+		6E2DC62D14034DF756D3A767 /* SourceSeparation in Frameworks */ = {isa = PBXBuildFile; productRef = 509A7A45A0A40EF151FD2C01 /* SourceSeparation */; };
 		717BE2D31F49E814A46F12A2 /* ListeningHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C29958437E190B5B66F5A006 /* ListeningHistoryStore.swift */; };
 		74B1FEDDD34AF8160CACBFAA /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA60F36EBB205A0CF9E80E18 /* SettingsView.swift */; };
 		79FA78A42CD8471E34B189E3 /* MacHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43B7A76449CCCA03331CE0C0 /* MacHomeView.swift */; };
 		7B421A18241936E49CB94B4D /* MacSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFEB4C2B81AA27FD06525226 /* MacSettingsView.swift */; };
 		7C8A0E949BEF70BFA18D46BD /* MacNowPlayingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B727A1415C4B95527C475CFF /* MacNowPlayingView.swift */; };
 		7F464ACCAEA55F417E050174 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C91DAA335E82569C063A21A /* HomeView.swift */; };
-		80182089D55D3B0B3C02CF77 /* License-Notices.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7FCC98EE8B7E029C66BE94FE /* License-Notices.txt */; };
 		82640156D8A6B02912BB73CA /* AppServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 613496809DE45C0E88FC81F8 /* AppServices.swift */; };
 		839242D6B06ACF059DC8A419 /* LyricsWidgetSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2403F40B579218E6382504FC /* LyricsWidgetSnapshotTests.swift */; };
 		83F01B948BEBCBC0440FBBEA /* Track.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76DFFB2225DC6057617855B1 /* Track.swift */; };
-		8714A6493DB258E956E42C52 /* discord_partner_sdk.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 435DABC2D7C5B329DEBAD8DD /* discord_partner_sdk.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		84ED5CBF1675D4DE93EDE871 /* VocalMixPhase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27055B6D3C907434C53C56B8 /* VocalMixPhase.swift */; };
 		88675808170240025E71D494 /* MacAppServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09C0C83212A0407536D4C86C /* MacAppServices.swift */; };
 		8AF0C47DC4319DF5DBA52327 /* TVCompanionServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5344BB6D554ADDE9AFD45A4B /* TVCompanionServer.swift */; };
 		8D0DF646B2A0573F57AFA562 /* bridge.html in Resources */ = {isa = PBXBuildFile; fileRef = 2FD1E35EBA81505D2D172A40 /* bridge.html */; };
@@ -84,6 +86,7 @@
 		9F58DFDB786E86F02DA67EC8 /* InnerTubeMusicApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D111028D21FB9AA0EA56C208 /* InnerTubeMusicApp.swift */; };
 		9FD7BAFC74274C45A8C14971 /* MacTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61AFBAE0629532BF26F2609 /* MacTheme.swift */; };
 		A5C2B541215114BB04EFD064 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E035A27E5280ED4CC6A1006B /* RootView.swift */; };
+		A5FE8E8C1BEBEAFDF138220F /* BufferedVocalMixPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 196AE275D359A6D01569D46A /* BufferedVocalMixPlayer.swift */; };
 		AC9C38D339CBEF813EAA2EB4 /* HomeRecommendationsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D69AD45A63A94217AB26FDED /* HomeRecommendationsStore.swift */; };
 		B214FF4FC1647712A92C7B6E /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E5A8DE91296019E9A6F69EB /* SearchView.swift */; };
 		B2F6197D1C150DDE6941DC8B /* ErrorLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7537F7EE32D4BE7815AB4C9A /* ErrorLogStore.swift */; };
@@ -97,7 +100,6 @@
 		BD337A47CC65355CA0880CBC /* MediaPlayer.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 92182173E4A82C8A074ABE08 /* MediaPlayer.framework */; };
 		C46993E9F727753985AA6FB3 /* InnerTubeMusicMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 044D7EEBAB84E9B46294F133 /* InnerTubeMusicMacApp.swift */; };
 		C68C30EB73A8868F87492064 /* ProgressiveMediaResourceLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0710F598EE07A5959C4BF14C /* ProgressiveMediaResourceLoader.swift */; };
-		C7F4959E10B66143C2295881 /* discord_partner_sdk.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 435DABC2D7C5B329DEBAD8DD /* discord_partner_sdk.xcframework */; };
 		C8981A42D3DC6B3787296EED /* ListeningHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C29958437E190B5B66F5A006 /* ListeningHistoryStore.swift */; };
 		CA2AC4FC107E2D168842C708 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7A992A7C2EEA109293C969B9 /* WidgetKit.framework */; };
 		D102D6CDD1AC08B23C33DEE3 /* TVCompanionRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC6A05898566D90AFB5ED199 /* TVCompanionRootView.swift */; };
@@ -164,17 +166,6 @@
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		D43AC82A5FFEB5338CEEAA6A /* Embed Frameworks */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "";
-			dstSubfolderSpec = 10;
-			files = (
-				8714A6493DB258E956E42C52 /* discord_partner_sdk.xcframework in Embed Frameworks */,
-			);
-			name = "Embed Frameworks";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -192,12 +183,15 @@
 		135AA0735BFBE9B1DC5C9CE7 /* InnerTubeMusicTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = InnerTubeMusicTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		164FBF99922BD9993F2C2C2D /* PlaybackHabitStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackHabitStoreTests.swift; sourceTree = "<group>"; };
 		1779D27706C103EBC803084D /* LyricsWidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsWidgetSnapshot.swift; sourceTree = "<group>"; };
+		196AE275D359A6D01569D46A /* BufferedVocalMixPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BufferedVocalMixPlayer.swift; sourceTree = "<group>"; };
 		197F37A2A2337620999068CC /* DiscordActivityPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscordActivityPayload.swift; sourceTree = "<group>"; };
 		1DE4B882562AA0DFD7830461 /* MediaIntentQuery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaIntentQuery.swift; sourceTree = "<group>"; };
 		1E5A8DE91296019E9A6F69EB /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
 		1FB95A5AFCE1D02619CCFD6C /* LyricsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsView.swift; sourceTree = "<group>"; };
 		21CF73B1288AFFB3D99D83DE /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
 		2403F40B579218E6382504FC /* LyricsWidgetSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsWidgetSnapshotTests.swift; sourceTree = "<group>"; };
+		27055B6D3C907434C53C56B8 /* VocalMixPhase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocalMixPhase.swift; sourceTree = "<group>"; };
+		2A082C407ACA75233E2602D0 /* VocalMixStemComposerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocalMixStemComposerTests.swift; sourceTree = "<group>"; };
 		2B006518AA54A81246414641 /* DiscordSDKBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = DiscordSDKBridge.h; sourceTree = "<group>"; };
 		2F4CEBEB77485AF79768AB4E /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
 		2FD1E35EBA81505D2D172A40 /* bridge.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = bridge.html; sourceTree = "<group>"; };
@@ -210,7 +204,6 @@
 		404726D80F7FA999723F5C32 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		41E96A068F83D79450D22D5C /* MiniPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayerView.swift; sourceTree = "<group>"; };
 		43284FC6A77E2C3505911B2A /* TVCompanionProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVCompanionProtocol.swift; sourceTree = "<group>"; };
-		435DABC2D7C5B329DEBAD8DD /* discord_partner_sdk.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = discord_partner_sdk.xcframework; path = Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework; sourceTree = "<group>"; };
 		43B7A76449CCCA03331CE0C0 /* MacHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHomeView.swift; sourceTree = "<group>"; };
 		4DD9136A744036FB0F75F76B /* PlaybackHabitStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackHabitStore.swift; sourceTree = "<group>"; };
 		4DE15B60845DF83FC302583B /* PlayerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerStore.swift; sourceTree = "<group>"; };
@@ -233,7 +226,6 @@
 		77FCA081A86E5605B6D64F28 /* AutomixSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomixSelectionTests.swift; sourceTree = "<group>"; };
 		7A992A7C2EEA109293C969B9 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		7C82F3300F1FA0EE7B6A9CA3 /* InnerTubeMusic.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = InnerTubeMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		7FCC98EE8B7E029C66BE94FE /* License-Notices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "License-Notices.txt"; sourceTree = "<group>"; };
 		8022065216185DA9168C016D /* DiscordCredentialsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscordCredentialsStore.swift; sourceTree = "<group>"; };
 		8037884F044BFD58A5F99AC2 /* Artist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Artist.swift; sourceTree = "<group>"; };
 		82826B8B18D607C5579D37A8 /* MacPlaybackInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPlaybackInspector.swift; sourceTree = "<group>"; };
@@ -311,7 +303,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				C7F4959E10B66143C2295881 /* discord_partner_sdk.xcframework in Frameworks */,
+				6E2DC62D14034DF756D3A767 /* SourceSeparation in Frameworks */,
 				619CE63C271103D5F09ADC5C /* CarPlay.framework in Frameworks */,
 				20E05F86EEC07B68496B0BEF /* Intents.framework in Frameworks */,
 				E964AF6504692330B788652D /* Network.framework in Frameworks */,
@@ -356,7 +348,6 @@
 			children = (
 				8FAB4F77A71929B9D5DA735A /* CarPlay.framework */,
 				F37394F46E95CF04B52BD89F /* DeviceDiscoveryUI.framework */,
-				435DABC2D7C5B329DEBAD8DD /* discord_partner_sdk.xcframework */,
 				D91E2CEDFDE8AE01D2D5D55C /* Intents.framework */,
 				92182173E4A82C8A074ABE08 /* MediaPlayer.framework */,
 				F2140358D80BD83F737C986B /* Network.framework */,
@@ -458,6 +449,7 @@
 				164FBF99922BD9993F2C2C2D /* PlaybackHabitStoreTests.swift */,
 				6FFA76AC1C2B35C4ADE949EB /* SettingsAndErrorLogTests.swift */,
 				B03AA155FE7CD6F1E504DF22 /* TVCompanionProtocolTests.swift */,
+				2A082C407ACA75233E2602D0 /* VocalMixStemComposerTests.swift */,
 			);
 			path = InnerTubeMusicTests;
 			sourceTree = "<group>";
@@ -548,7 +540,6 @@
 		D02A1B191A7F11691E4B5C72 = {
 			isa = PBXGroup;
 			children = (
-				E654D300C8AB8B3A71E26561 /* DiscordSocialSDK */,
 				472A683A95D5FC0172B61C34 /* InnerTubeMusic */,
 				ED2568F5776ACA75F0A97683 /* InnerTubeMusicIntents */,
 				D0F6DFFC6C9F131370380792 /* InnerTubeMusicLyricsWidget */,
@@ -578,6 +569,7 @@
 				D6646E2E42F2DCCE55F2A534 /* AutomixSelection.swift */,
 				67FB19758EA80DC032721203 /* SyncedLyrics.swift */,
 				76DFFB2225DC6057617855B1 /* Track.swift */,
+				27055B6D3C907434C53C56B8 /* VocalMixPhase.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -593,15 +585,6 @@
 				135AA0735BFBE9B1DC5C9CE7 /* InnerTubeMusicTV.app */,
 			);
 			name = Products;
-			sourceTree = "<group>";
-		};
-		E654D300C8AB8B3A71E26561 /* DiscordSocialSDK */ = {
-			isa = PBXGroup;
-			children = (
-				7FCC98EE8B7E029C66BE94FE /* License-Notices.txt */,
-			);
-			name = DiscordSocialSDK;
-			path = Vendor/DiscordSocialSDK;
 			sourceTree = "<group>";
 		};
 		ED2568F5776ACA75F0A97683 /* InnerTubeMusicIntents */ = {
@@ -634,6 +617,7 @@
 		F57622D0D48F756B88ED1DF3 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				196AE275D359A6D01569D46A /* BufferedVocalMixPlayer.swift */,
 				C46BE5812739A4E1810FB7CF /* LyricsService.swift */,
 				0710F598EE07A5959C4BF14C /* ProgressiveMediaResourceLoader.swift */,
 				B738F0A7F99367ED4B036D81 /* YouTubeService.swift */,
@@ -671,7 +655,6 @@
 				670756C1C9AA46D4532A7969 /* Resources */,
 				C69A5FD8BACE58224C469051 /* Frameworks */,
 				369F1E9B8AD9E3A844593505 /* Embed Foundation Extensions */,
-				D43AC82A5FFEB5338CEEAA6A /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
@@ -681,6 +664,7 @@
 			);
 			name = InnerTubeMusic;
 			packageProductDependencies = (
+				509A7A45A0A40EF151FD2C01 /* SourceSeparation */,
 			);
 			productName = InnerTubeMusic;
 			productReference = 7C82F3300F1FA0EE7B6A9CA3 /* InnerTubeMusic.app */;
@@ -772,15 +756,18 @@
 						ProvisioningStyle = Automatic;
 					};
 					2FD79EC9EFAFEFA0007236D6 = {
+						DevelopmentTeam = KPAFTUKTFY;
 						ProvisioningStyle = Automatic;
 					};
 					48CE04FA5E4AD1FBAC62428C = {
 						ProvisioningStyle = Automatic;
 					};
 					921177A4AF3D0F243D87A756 = {
+						DevelopmentTeam = KPAFTUKTFY;
 						ProvisioningStyle = Automatic;
 					};
 					D030203AA5E25F96AD85CDA3 = {
+						DevelopmentTeam = KPAFTUKTFY;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -794,6 +781,9 @@
 			);
 			mainGroup = D02A1B191A7F11691E4B5C72;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				7AAA1D264E32C0011B43A20B /* XCRemoteSwiftPackageReference "speech-swift" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = DF83A3B114A645208983723A /* Products */;
 			projectDirPath = "";
@@ -815,7 +805,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				B79A649FC246930CF7625490 /* Assets.xcassets in Resources */,
-				80182089D55D3B0B3C02CF77 /* License-Notices.txt in Resources */,
 				8D0DF646B2A0573F57AFA562 /* bridge.html in Resources */,
 				5231BF56C3BFC76E3B640C80 /* youtube-bridge.js in Resources */,
 			);
@@ -886,6 +875,7 @@
 				B91BFC3B7B09C0F5DA70134C /* SyncedLyrics.swift in Sources */,
 				83F01B948BEBCBC0440FBBEA /* Track.swift in Sources */,
 				522302DCE9BF4A0267F0AB8A /* TrackRow.swift in Sources */,
+				0026A84A36F134C11271BBD5 /* VocalMixPhase.swift in Sources */,
 				1B31B917DF3C1C292BDF34DE /* YouTubeService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -919,6 +909,7 @@
 				EDB6231114AE4673D2DB428B /* PlaybackHabitStoreTests.swift in Sources */,
 				E258FECDCE3A00E5AA567BA1 /* SettingsAndErrorLogTests.swift in Sources */,
 				527101DC8EE16712294A85DA /* TVCompanionProtocolTests.swift in Sources */,
+				0397C768A5D01D263DFA83B7 /* VocalMixStemComposerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -933,6 +924,7 @@
 				DB241C82E41BD35E24CCEF28 /* Artist.swift in Sources */,
 				091050FC9E7E9C68F79FBAF8 /* ArtistView.swift in Sources */,
 				B340A1544138B7DE067444DF /* AutomixSelection.swift in Sources */,
+				A5FE8E8C1BEBEAFDF138220F /* BufferedVocalMixPlayer.swift in Sources */,
 				324E94378F5706F86BA5B1EA /* CarPlaySceneDelegate.swift in Sources */,
 				186C4F1AC9DB184C2C96F32B /* DiscordActivityPayload.swift in Sources */,
 				2FD35387931647085E3FE99D /* DiscordCredentialsStore.swift in Sources */,
@@ -967,6 +959,7 @@
 				198E04A34902669F15D6C1E9 /* TVCompanionWireConnection.swift in Sources */,
 				3F3117A0AB638BB01FA2C6DF /* Track.swift in Sources */,
 				2E7A61D696AC541B386387A9 /* TrackRow.swift in Sources */,
+				84ED5CBF1675D4DE93EDE871 /* VocalMixPhase.swift in Sources */,
 				F4F8D57AA68E76E1E6938AB8 /* YouTubeService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1004,9 +997,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
-				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CLANG_CXX_LIBRARY = "libc++";
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
@@ -1037,7 +1031,8 @@
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu11;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
@@ -1052,6 +1047,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -1129,6 +1125,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicLyricsWidget/InnerTubeMusicLyricsWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicLyricsWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1170,6 +1167,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1191,12 +1189,9 @@
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusic/InnerTubeMusic.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"\"Vendor/DiscordSocialSDK\"",
-				);
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusic/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1215,6 +1210,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1234,6 +1230,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicLyricsWidget/InnerTubeMusicLyricsWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicLyricsWidget/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1253,9 +1250,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
-				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CLANG_CXX_LIBRARY = "libc++";
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
@@ -1286,7 +1284,8 @@
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu11;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
 				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
@@ -1295,6 +1294,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -1314,12 +1314,9 @@
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusic/InnerTubeMusic.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"\"Vendor/DiscordSocialSDK\"",
-				);
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusic/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1339,6 +1336,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicIntents/InnerTubeMusicIntents.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicIntents/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1360,6 +1358,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = InnerTubeMusicIntents/InnerTubeMusicIntents.entitlements;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = KPAFTUKTFY;
 				INFOPLIST_FILE = InnerTubeMusicIntents/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1442,6 +1441,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		7AAA1D264E32C0011B43A20B /* XCRemoteSwiftPackageReference "speech-swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/soniqo/speech-swift";
+			requirement = {
+				kind = exactVersion;
+				version = 0.0.23;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		509A7A45A0A40EF151FD2C01 /* SourceSeparation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7AAA1D264E32C0011B43A20B /* XCRemoteSwiftPackageReference "speech-swift" */;
+			productName = SourceSeparation;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A9FB0B5E8137131FDB4BFE68 /* Project object */;
 }

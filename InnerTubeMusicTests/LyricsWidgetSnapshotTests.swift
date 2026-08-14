@@ -343,10 +343,45 @@ final class LyricsWidgetSnapshotTests: XCTestCase {
         XCTAssertNil(presentation.nextLine)
     }
 
+    func testPresentationCarriesTrackMetadataAcrossLyricsStates() {
+        let track = LyricsWidgetSnapshot.TrackMetadata(
+            title: "Widget Song",
+            artist: "First Artist, Second Artist",
+            artworkURL: "https://example.com/cover.jpg"
+        )
+
+        for phase in [
+            LyricsWidgetSnapshot.Phase.loading,
+            .available,
+            .unavailable,
+            .failed
+        ] {
+            let snapshot = LyricsWidgetSnapshot(
+                phase: phase,
+                trackID: "track-1",
+                track: track,
+                isPlaying: true,
+                isLoading: false,
+                anchorDate: anchorDate,
+                anchorElapsed: 0,
+                duration: 180,
+                cues: []
+            )
+
+            XCTAssertEqual(snapshot.presentation(at: anchorDate).track, track)
+        }
+    }
+
     func testSnapshotRoundTripsThroughSharedJSONEncoding() throws {
+        let track = LyricsWidgetSnapshot.TrackMetadata(
+            title: "Widget Song",
+            artist: "First Artist, Second Artist",
+            artworkURL: "https://example.com/cover.jpg"
+        )
         let snapshot = LyricsWidgetSnapshot(
             phase: .available,
             trackID: "track-1",
+            track: track,
             isPlaying: true,
             isLoading: false,
             anchorDate: anchorDate.addingTimeInterval(0.125),
@@ -362,11 +397,38 @@ final class LyricsWidgetSnapshotTests: XCTestCase {
         let decoded = try LyricsWidgetSnapshotStore.decoded(encoded)
 
         XCTAssertEqual(decoded, snapshot)
+        XCTAssertEqual(decoded.track, track)
         XCTAssertEqual(
             decoded.presentation(at: anchorDate).visibleCues,
             snapshot.presentation(at: anchorDate).visibleCues
         )
         XCTAssertLessThan(encoded.count, 4_096)
+    }
+
+    func testSnapshotDecodesLegacyVersionWithoutTrackMetadata() throws {
+        let legacyJSON = """
+        {
+          "anchorDate": 1700000000000,
+          "anchorElapsed": 0,
+          "cues": [
+            {"endTime": 4, "startTime": 1, "text": "Legacy line"}
+          ],
+          "duration": 20,
+          "isLoading": false,
+          "isPlaying": true,
+          "phase": "available",
+          "trackID": "track-1",
+          "updatedAt": 1700000000000,
+          "version": 2
+        }
+        """
+        let decoded = try LyricsWidgetSnapshotStore.decoded(
+            XCTUnwrap(legacyJSON.data(using: .utf8))
+        )
+
+        XCTAssertNil(decoded.track)
+        XCTAssertEqual(decoded.trackID, "track-1")
+        XCTAssertEqual(decoded.cues.map(\.text), ["Legacy line"])
     }
 
     private func makeSnapshot(

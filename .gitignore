@@ -22,4 +22,5 @@ npm-debug.log*
 
 # Discord Social SDK (downloaded separately under its own license)
 DiscordSocialSdk-*.zip
-Vendor/DiscordSocialSDK/
+Vendor/DiscordSocialSDK/*
+!Vendor/DiscordSocialSDK/README.md

@@ -112,6 +112,8 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var audioQualityLabel: String?
     @Published private(set) var volume: Double = 1
+    @Published private(set) var vocalMixPhase = VocalMixSupport.inactivePhase
+    @Published private(set) var vocalLevel: Double = 1
     @Published private(set) var displayedQueueTracks: [Track] = []
     @Published private(set) var automixTrackIDs: Set<String> = []
     @Published private(set) var isLoadingAutomix = false
@@ -235,7 +237,17 @@ final class PlayerStore: ObservableObject {
     private var needsAudioSessionActivationRetry = false
     private var audioSessionActivationRetryTask: Task<Void, Never>?
     private var audioSessionActivationRetryCount = 0
+    private var bufferedVocalMixPlayer: BufferedVocalMixPlayer?
+    private var vocalMixPreparationTask: Task<Void, Never>?
+    private var vocalMixProgressTask: Task<Void, Never>?
+    private var vocalMixRequestID = UUID()
+    private var vocalMixTrackID: String?
+    private var vocalMixSource: VocalMixMediaSource?
+    private var vocalMixResumePosition: Double = 0
+    private var vocalMixSeekInFlight = false
+    private var lastReducedVocalLevel: Double = 0.15
 #endif
+    private var activePreparedPlayback: PreparedPlayback?
     private let artworkCache: NSCache<NSString, MPMediaItemArtwork> = {
         let cache = NSCache<NSString, MPMediaItemArtwork>()
         cache.countLimit = 8
@@ -286,6 +298,8 @@ final class PlayerStore: ObservableObject {
         artworkTask?.cancel()
 #if os(iOS)
         audioSessionActivationRetryTask?.cancel()
+        vocalMixPreparationTask?.cancel()
+        vocalMixProgressTask?.cancel()
 #endif
         activeResourceLoader?.invalidate()
         mediaSession.invalidateAndCancel()
@@ -317,7 +331,7 @@ final class PlayerStore: ObservableObject {
 
         if isNowActive {
             samplePlaybackProgress(
-                at: player.currentTime(),
+                at: currentPlaybackTime(),
                 publishesUI: shouldPublishPlaybackProgress
             )
             loadLyricsForCurrentTrackIfNeeded()
@@ -336,7 +350,7 @@ final class PlayerStore: ObservableObject {
         guard wasVisible != isProgressPresentationVisible else { return }
         installTimeObserver()
         if shouldPublishPlaybackProgress {
-            samplePlaybackProgress(at: player.currentTime(), publishesUI: true)
+            samplePlaybackProgress(at: currentPlaybackTime(), publishesUI: true)
         }
     }
 
@@ -407,6 +421,7 @@ final class PlayerStore: ObservableObject {
     ) {
 #if os(iOS)
         cancelAudioSessionActivationRetry(resetAttemptCount: true)
+        resetVocalMixForTrackChange()
 #endif
         let isAutomaticRetry = automaticRetryPosition != nil
         if !isAutomaticRetry {
@@ -427,6 +442,7 @@ final class PlayerStore: ObservableObject {
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
         activePlaybackDiagnostics = nil
+        activePreparedPlayback = nil
         itemObservers.removeAll()
 
         currentTrack = track
@@ -512,6 +528,7 @@ final class PlayerStore: ObservableObject {
         automaticRetryPosition: Double?
     ) {
         let source = preparedPlayback.source
+        activePreparedPlayback = preparedPlayback
         audioQualityLabel = source.audioQualityLabel
         activePlaybackDiagnostics = ActivePlaybackDiagnostics(
             delivery: source.delivery,
@@ -578,6 +595,26 @@ final class PlayerStore: ObservableObject {
 
     func togglePlayback() {
         guard let currentTrack else { return }
+#if os(iOS)
+        if isVocalMixEngaged {
+            if wantsPlayback {
+                creditPlaybackThroughCurrentTimeIfNeeded()
+                wantsPlayback = false
+                bufferedVocalMixPlayer?.pause()
+                isPlaying = false
+            } else if duration > 0,
+                      currentPlaybackElapsed() >= max(duration - 0.25, 0) {
+                wantsPlayback = true
+                advanceQueue()
+            } else {
+                wantsPlayback = true
+                requestPlayerPlayback()
+            }
+            isLoading = false
+            updateNowPlaying()
+            return
+        }
+#endif
         if wantsPlayback {
             creditPlaybackThroughCurrentTimeIfNeeded()
             cancelAutomaticPlaybackRetry(resetAttemptCount: false)
@@ -608,7 +645,334 @@ final class PlayerStore: ObservableObject {
         let clampedValue = min(max(value, 0), 1)
         volume = clampedValue
         player.volume = Float(clampedValue)
+#if os(iOS)
+        bufferedVocalMixPlayer?.setVolume(Float(clampedValue))
+#endif
     }
+
+    func toggleVocalMix() {
+#if os(iOS)
+        guard VocalMixSupport.isAvailable else { return }
+        switch vocalMixPhase {
+        case .unavailable:
+            break
+        case .idle, .failed:
+            beginVocalMixPreparation()
+        case .loadingModel, .buffering:
+            cancelVocalMixPreparation(resumeOriginalPlayback: true)
+        case .active:
+            if vocalLevel < 0.98 {
+                lastReducedVocalLevel = vocalLevel
+                setVocalLevel(1)
+            } else {
+                setVocalLevel(lastReducedVocalLevel)
+            }
+        }
+#endif
+    }
+
+    func setVocalLevel(_ value: Double) {
+#if os(iOS)
+        let clampedValue = min(max(value, 0), 1)
+        vocalLevel = clampedValue
+        bufferedVocalMixPlayer?.setVocalLevel(Float(clampedValue))
+#endif
+    }
+
+    func commitVocalLevel() {
+#if os(iOS)
+        if vocalLevel < 0.98 {
+            lastReducedVocalLevel = vocalLevel
+        }
+#endif
+    }
+
+#if os(iOS)
+    private var isVocalMixPreparing: Bool {
+        switch vocalMixPhase {
+        case .loadingModel, .buffering:
+            true
+        case .unavailable, .idle, .active, .failed:
+            false
+        }
+    }
+
+    private var isVocalMixEngaged: Bool {
+        isVocalMixPreparing || vocalMixPhase == .active
+    }
+
+    private func beginVocalMixPreparation() {
+        guard VocalMixSupport.isAvailable else { return }
+        guard let track = currentTrack else { return }
+
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        let startTime = currentPlaybackElapsed()
+        vocalMixResumePosition = startTime
+        vocalMixSeekInFlight = false
+        vocalMixPhase = .loadingModel(
+            progress: 0,
+            status: "Finding a separable stream"
+        )
+        vocalLevel = lastReducedVocalLevel
+        player.pause()
+        isPlaying = false
+        isLoading = false
+        updateNowPlaying()
+
+        vocalMixPreparationTask?.cancel()
+        let requestID = UUID()
+        vocalMixRequestID = requestID
+        vocalMixTrackID = track.id
+        vocalMixPreparationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let preparedPlayback: PreparedPlayback
+                if let activePreparedPlayback,
+                   activePreparedPlayback.source.delivery == .progressive {
+                    preparedPlayback = activePreparedPlayback
+                } else {
+                    let source = try await resolveProgressiveStream(for: track.id)
+                    try Task.checkCancellation()
+                    preparedPlayback = PreparedPlayback(source: source, cachedPrefix: nil)
+                }
+
+                guard vocalMixRequestID == requestID,
+                      currentTrack?.id == track.id else { return }
+                let source = VocalMixMediaSource(
+                    sourceURL: preparedPlayback.source.url,
+                    mimeType: preparedPlayback.source.mimeType,
+                    headers: preparedPlayback.source.headers,
+                    contentLength: preparedPlayback.source.contentLength,
+                    duration: preparedPlayback.source.duration > 0
+                        ? preparedPlayback.source.duration
+                        : duration,
+                    cachedPrefix: preparedPlayback.cachedPrefix
+                )
+                vocalMixSource = source
+                vocalMixPreparationTask = nil
+                prepareVocalMixRenderer(source: source, startTime: startTime)
+            } catch is CancellationError {
+            } catch {
+                guard vocalMixRequestID == requestID,
+                      currentTrack?.id == track.id else { return }
+                vocalMixPreparationTask = nil
+                failVocalMix(
+                    message: error.localizedDescription,
+                    resumeOriginalPlayback: true
+                )
+            }
+        }
+    }
+
+    private func prepareVocalMixRenderer(
+        source: VocalMixMediaSource,
+        startTime: Double
+    ) {
+        guard VocalMixSupport.isAvailable else {
+            failVocalMix(
+                message: VocalMixSupport.unavailableReason,
+                resumeOriginalPlayback: true
+            )
+            return
+        }
+
+        vocalMixPreparationTask?.cancel()
+        vocalMixProgressTask?.cancel()
+        vocalMixProgressTask = nil
+
+        let requestID = UUID()
+        vocalMixRequestID = requestID
+        vocalMixResumePosition = startTime
+        vocalMixPhase = .loadingModel(progress: 0, status: "Loading vocal model")
+        isPlaying = false
+        isLoading = false
+
+        let renderer = bufferedVocalMixPlayer ?? BufferedVocalMixPlayer()
+        renderer.eventHandler = { [weak self, weak renderer] event in
+            guard let self, let renderer else { return }
+            self.handleVocalMixEvent(
+                event,
+                renderer: renderer,
+                requestID: requestID
+            )
+        }
+        bufferedVocalMixPlayer = renderer
+        renderer.prepare(
+            source: source,
+            startTime: startTime,
+            vocalLevel: Float(vocalLevel),
+            masterVolume: Float(volume),
+            shouldPlay: wantsPlayback && !isAudioSessionInterrupted
+        )
+    }
+
+    private func handleVocalMixEvent(
+        _ event: BufferedVocalMixPlayer.Event,
+        renderer: BufferedVocalMixPlayer,
+        requestID: UUID
+    ) {
+        guard vocalMixRequestID == requestID,
+              bufferedVocalMixPlayer === renderer,
+              currentTrack?.id == vocalMixTrackID else { return }
+
+        switch event {
+        case .loadingModel(let progress, let status):
+            vocalMixPhase = .loadingModel(progress: progress, status: status)
+        case .buffering(let bufferedSeconds, let targetSeconds):
+            vocalMixPhase = .buffering(
+                bufferedSeconds: bufferedSeconds,
+                targetSeconds: targetSeconds
+            )
+        case .ready:
+            vocalMixPhase = .active
+            isPlaying = renderer.isPlaying
+            isLoading = false
+            if vocalMixSeekInFlight {
+                listeningSession.endSeek(at: renderer.currentTime)
+                vocalMixSeekInFlight = false
+            } else {
+                listeningSession.rebaseline()
+            }
+            startVocalMixProgressUpdates(requestID: requestID)
+            if renderer.isPlaying {
+                startSpeculativePrefetchIfNeeded()
+                ensureAutomixTail()
+            }
+            AppHaptics.success()
+            updateNowPlaying()
+        case .finished:
+            isPlaying = false
+            samplePlaybackProgress(
+                at: CMTime(seconds: renderer.currentTime, preferredTimescale: 600),
+                publishesUI: true,
+                isPlayingOverride: true
+            )
+            completeCurrentPlaybackNaturally()
+        case .failed(let message):
+            failVocalMix(message: message, resumeOriginalPlayback: true)
+        }
+    }
+
+    private func startVocalMixProgressUpdates(requestID: UUID) {
+        vocalMixProgressTask?.cancel()
+        vocalMixProgressTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      self.vocalMixRequestID == requestID,
+                      case .active = self.vocalMixPhase,
+                      let renderer = self.bufferedVocalMixPlayer else { return }
+                self.samplePlaybackProgress(
+                    at: CMTime(seconds: renderer.currentTime, preferredTimescale: 600),
+                    publishesUI: self.shouldPublishPlaybackProgress,
+                    isPlayingOverride: renderer.isPlaying,
+                    allowsContinuityRetry: true
+                )
+                self.isPlaying = renderer.isPlaying
+                let delay = self.shouldPublishPlaybackProgress
+                    ? UInt64(Self.foregroundProgressInterval * 1_000_000_000)
+                    : UInt64(Self.backgroundProgressInterval * 1_000_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: delay)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func cancelVocalMixPreparation(resumeOriginalPlayback: Bool) {
+        let resumeTime = max(
+            bufferedVocalMixPlayer?.currentTime ?? vocalMixResumePosition,
+            0
+        )
+        vocalMixRequestID = UUID()
+        vocalMixPreparationTask?.cancel()
+        vocalMixPreparationTask = nil
+        vocalMixProgressTask?.cancel()
+        vocalMixProgressTask = nil
+        bufferedVocalMixPlayer?.stop()
+        bufferedVocalMixPlayer = nil
+        vocalMixTrackID = nil
+        vocalMixSource = nil
+        if vocalMixSeekInFlight {
+            listeningSession.endSeek(at: resumeTime)
+        }
+        vocalMixSeekInFlight = false
+        vocalMixPhase = VocalMixSupport.inactivePhase
+        vocalLevel = 1
+        isPlaying = false
+        seekOriginalPlayer(
+            to: resumeTime,
+            resumePlayback: resumeOriginalPlayback && wantsPlayback
+        )
+    }
+
+    private func failVocalMix(message: String, resumeOriginalPlayback: Bool) {
+        let resumeTime = max(
+            bufferedVocalMixPlayer?.currentTime ?? vocalMixResumePosition,
+            0
+        )
+        vocalMixRequestID = UUID()
+        vocalMixPreparationTask?.cancel()
+        vocalMixPreparationTask = nil
+        vocalMixProgressTask?.cancel()
+        vocalMixProgressTask = nil
+        bufferedVocalMixPlayer?.stop()
+        bufferedVocalMixPlayer = nil
+        vocalMixTrackID = nil
+        vocalMixSource = nil
+        if vocalMixSeekInFlight {
+            listeningSession.endSeek(at: resumeTime)
+        }
+        vocalMixSeekInFlight = false
+        vocalMixPhase = VocalMixSupport.isAvailable
+            ? .failed(message: message)
+            : .unavailable
+        vocalLevel = 1
+        isPlaying = false
+        seekOriginalPlayer(
+            to: resumeTime,
+            resumePlayback: resumeOriginalPlayback && wantsPlayback
+        )
+    }
+
+    private func seekOriginalPlayer(to seconds: Double, resumePlayback: Bool) {
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.samplePlaybackProgress(
+                    at: self.player.currentTime(),
+                    publishesUI: true
+                )
+                if resumePlayback {
+                    self.requestPlayerPlayback()
+                } else {
+                    self.updateNowPlaying()
+                }
+            }
+        }
+    }
+
+    private func resetVocalMixForTrackChange() {
+        vocalMixRequestID = UUID()
+        vocalMixPreparationTask?.cancel()
+        vocalMixPreparationTask = nil
+        vocalMixProgressTask?.cancel()
+        vocalMixProgressTask = nil
+        bufferedVocalMixPlayer?.stop()
+        bufferedVocalMixPlayer = nil
+        vocalMixTrackID = nil
+        vocalMixSource = nil
+        vocalMixSeekInFlight = false
+        vocalMixResumePosition = 0
+        vocalMixPhase = VocalMixSupport.inactivePhase
+        vocalLevel = 1
+    }
+#endif
 
     func companionPlaybackSnapshot() -> (elapsed: Double, duration: Double) {
         playbackSnapshot()
@@ -616,6 +980,21 @@ final class PlayerStore: ObservableObject {
 
     func seek(to seconds: Double) {
         let target = duration > 0 ? min(max(seconds, 0), duration) : max(seconds, 0)
+#if os(iOS)
+        if case .active = vocalMixPhase, let source = vocalMixSource {
+            creditPlaybackThroughCurrentTimeIfNeeded()
+            listeningSession.beginSeek()
+            vocalMixSeekInFlight = true
+            progress.elapsed = target
+            vocalMixResumePosition = target
+            prepareVocalMixRenderer(source: source, startTime: target)
+            updateNowPlaying()
+            return
+        }
+        if isVocalMixPreparing {
+            resetVocalMixForTrackChange()
+        }
+#endif
         let requestID = UUID()
         let trackID = currentTrack?.id
         creditPlaybackThroughCurrentTimeIfNeeded()
@@ -878,6 +1257,9 @@ final class PlayerStore: ObservableObject {
         isPlaying = false
         isLoading = false
         player.pause()
+#if os(iOS)
+        bufferedVocalMixPlayer?.pause()
+#endif
         updateNowPlaying()
     }
 
@@ -923,9 +1305,7 @@ final class PlayerStore: ObservableObject {
         let isNeededAtPlaybackBoundary = boundaryWaitingTrackID != nil
         let upcomingTrackCount = queue.currentAndUpcomingTracks.dropFirst().count
         let isNeededForContinuity = wantsPlayback && upcomingTrackCount == 0
-        let canFillProactively = isHandsetPresentationActive &&
-            player.currentItem?.status == .readyToPlay &&
-            player.timeControlStatus == .playing
+        let canFillProactively = isHandsetPresentationActive && isPlaying
         guard isNeededAtPlaybackBoundary || isNeededForContinuity || canFillProactively else {
             return
         }
@@ -1401,6 +1781,9 @@ final class PlayerStore: ObservableObject {
 
     private func clearPlayback() {
         creditPlaybackThroughCurrentTimeIfNeeded()
+#if os(iOS)
+        resetVocalMixForTrackChange()
+#endif
         cancelRecommendationRequest()
         resetAutomixSelectionState()
         cancelAutomaticPlaybackRetry(resetAttemptCount: true)
@@ -1412,6 +1795,7 @@ final class PlayerStore: ObservableObject {
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
         activePlaybackDiagnostics = nil
+        activePreparedPlayback = nil
         itemObservers.removeAll()
         artworkTask?.cancel()
         artworkTask = nil
@@ -1455,10 +1839,8 @@ final class PlayerStore: ObservableObject {
 #if os(iOS)
         if isAudioSessionInterrupted {
             playbackRequestedDuringAudioInterruption = true
-            player.play()
             return
         }
-
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             cancelAudioSessionActivationRetry(resetAttemptCount: true)
@@ -1478,6 +1860,25 @@ final class PlayerStore: ObservableObject {
                     "Audio-session activation retry failed: domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
                 )
             }
+        }
+        if isVocalMixPreparing {
+            // play() also records the renderer's desired state before it is ready.
+            bufferedVocalMixPlayer?.play()
+            return
+        }
+#endif
+#if os(iOS)
+        if case .active = vocalMixPhase, let bufferedVocalMixPlayer {
+            player.pause()
+            bufferedVocalMixPlayer.play()
+            isPlaying = bufferedVocalMixPlayer.isPlaying
+            isLoading = false
+            if isPlaying {
+                startSpeculativePrefetchIfNeeded()
+                ensureAutomixTail()
+            }
+            updateNowPlaying()
+            return
         }
 #endif
         player.play()
@@ -1562,6 +1963,42 @@ final class PlayerStore: ObservableObject {
         }
         throw lastError
     }
+
+#if os(iOS)
+    private func resolveProgressiveStream(for videoID: String) async throws -> PlaybackSource {
+        Self.logger.info("Resolving a progressive stream for Vocal Mix")
+        await youtube.prepareForPlayback()
+        try Task.checkCancellation()
+        var lastError: Error = PlaybackPreparationError.invalidStream
+
+        for attempt in 0..<3 {
+            do {
+                let resolution = try await youtube.streams(
+                    for: videoID,
+                    forceRefresh: attempt == 2
+                )
+                resolution.diagnostics?.logMessages.forEach {
+                    Self.logger.info("Vocal Mix stream diagnostic: \($0, privacy: .public)")
+                }
+                return try await playableSource(
+                    from: resolution.streams,
+                    preferredDelivery: .progressive
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                guard attempt < 2 else { break }
+                do {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                } catch {
+                    throw CancellationError()
+                }
+            }
+        }
+        throw lastError
+    }
+#endif
 
     private func cachedPlaybackIfUsable(for videoID: String) -> PreparedPlayback? {
         guard let cached = cachedPlaybackSources[videoID], isUsable(cached) else {
@@ -1779,7 +2216,7 @@ final class PlayerStore: ObservableObject {
     private var canRunQueuePrefetch: Bool {
         Self.allowsQueuePrefetch(
             playbackIsReady: player.currentItem?.status == .readyToPlay,
-            playbackIsPlaying: player.timeControlStatus == .playing
+            playbackIsPlaying: isPlaying
         )
     }
 
@@ -2488,6 +2925,31 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    private func completeCurrentPlaybackNaturally() {
+        let snapshot = playbackSnapshot()
+        if let track = currentTrack,
+           listeningSession.trackID == track.id,
+           listeningSession.finish(duration: snapshot.duration) {
+            recordQualifiedListen(to: track)
+        }
+        if let track = currentTrack,
+           resolvedPlaybackHabitIDs.insert(playbackHabitID).inserted {
+            if automixTrackIDs.contains(track.id) {
+                automixSelectionSession?.record(track, outcome: .completed)
+            }
+            recordPlaybackHabit(
+                .naturalCompletion,
+                for: track,
+                progress: snapshot.elapsed,
+                duration: snapshot.duration
+            )
+        }
+        queueTransitionStartedAt = wantsPlayback
+            ? ProcessInfo.processInfo.systemUptime
+            : nil
+        advanceQueue()
+    }
+
     private func observePlayer() {
         player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
@@ -2501,33 +2963,12 @@ final class PlayerStore: ObservableObject {
             guard notification.object as? AVPlayerItem === self?.player.currentItem else { return }
             Task { @MainActor in
                 guard let self else { return }
-                let snapshot = self.playbackSnapshot(at: self.player.currentTime())
                 self.samplePlaybackProgress(
                     at: self.player.currentTime(),
                     publishesUI: self.shouldPublishPlaybackProgress,
                     isPlayingOverride: true
                 )
-                if let track = self.currentTrack,
-                   self.listeningSession.trackID == track.id,
-                   self.listeningSession.finish(duration: snapshot.duration) {
-                    self.recordQualifiedListen(to: track)
-                }
-                if let track = self.currentTrack,
-                   self.resolvedPlaybackHabitIDs.insert(self.playbackHabitID).inserted {
-                    if self.automixTrackIDs.contains(track.id) {
-                        self.automixSelectionSession?.record(track, outcome: .completed)
-                    }
-                    self.recordPlaybackHabit(
-                        .naturalCompletion,
-                        for: track,
-                        progress: snapshot.elapsed,
-                        duration: snapshot.duration
-                    )
-                }
-                self.queueTransitionStartedAt = self.wantsPlayback
-                    ? ProcessInfo.processInfo.systemUptime
-                    : nil
-                self.advanceQueue()
+                self.completeCurrentPlaybackNaturally()
             }
         }
         let stalledObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main) { [weak self] notification in
@@ -2679,7 +3120,7 @@ final class PlayerStore: ObservableObject {
            listeningSession.update(
                elapsed: snapshot.elapsed,
                duration: snapshot.duration,
-               isPlaying: isPlayingOverride ?? (player.timeControlStatus == .playing)
+               isPlaying: isPlayingOverride ?? isPlaying
         ) {
             recordQualifiedListen(to: track)
         }
@@ -2784,7 +3225,7 @@ final class PlayerStore: ObservableObject {
         snapshot: (elapsed: Double, duration: Double)
     ) {
         guard wantsPlayback,
-              player.timeControlStatus == .playing,
+              isPlaying,
               snapshot.duration > 0,
               snapshot.duration - snapshot.elapsed <= 30,
               let currentTrack else { return }
@@ -2824,7 +3265,16 @@ final class PlayerStore: ObservableObject {
     }
 
     private func playbackSnapshot(at time: CMTime? = nil) -> (elapsed: Double, duration: Double) {
-        let rawElapsed = (time ?? player.currentTime()).seconds
+        let rawElapsed: Double
+#if os(iOS)
+        if time == nil, isVocalMixEngaged {
+            rawElapsed = bufferedVocalMixPlayer?.currentTime ?? vocalMixResumePosition
+        } else {
+            rawElapsed = (time ?? player.currentTime()).seconds
+        }
+#else
+        rawElapsed = (time ?? player.currentTime()).seconds
+#endif
         let safeElapsed = rawElapsed.isFinite ? max(rawElapsed, 0) : 0
         let itemDuration = player.currentItem?.duration.seconds ?? 0
         let resolvedDuration = currentTrack?.playbackDuration(
@@ -2842,10 +3292,35 @@ final class PlayerStore: ObservableObject {
         playbackSnapshot().elapsed
     }
 
+    private func currentPlaybackTime() -> CMTime {
+#if os(iOS)
+        if isVocalMixEngaged {
+            return CMTime(
+                seconds: bufferedVocalMixPlayer?.currentTime ?? vocalMixResumePosition,
+                preferredTimescale: 600
+            )
+        }
+#endif
+        return player.currentTime()
+    }
+
     private func creditPlaybackThroughCurrentTimeIfNeeded() {
         guard let currentTrack,
               listeningSession.trackID == currentTrack.id,
               isPlaying || player.timeControlStatus == .playing else { return }
+#if os(iOS)
+        if isVocalMixEngaged, let bufferedVocalMixPlayer {
+            samplePlaybackProgress(
+                at: CMTime(
+                    seconds: bufferedVocalMixPlayer.currentTime,
+                    preferredTimescale: 600
+                ),
+                publishesUI: shouldPublishPlaybackProgress,
+                isPlayingOverride: true
+            )
+            return
+        }
+#endif
         samplePlaybackProgress(
             at: player.currentTime(),
             publishesUI: shouldPublishPlaybackProgress,
@@ -2880,6 +3355,18 @@ final class PlayerStore: ObservableObject {
     }
 
     private func handleTimeControlStatus(_ status: AVPlayer.TimeControlStatus) {
+#if os(iOS)
+        if isVocalMixEngaged {
+            if case .active = vocalMixPhase {
+                isPlaying = bufferedVocalMixPlayer?.isPlaying == true
+            } else {
+                isPlaying = false
+            }
+            isLoading = false
+            updateNowPlaying()
+            return
+        }
+#endif
         let wasPlaying = isPlaying
         if wasPlaying, status != .playing {
             // Credit the final interval before a pause or stall. Background
@@ -3071,6 +3558,13 @@ final class PlayerStore: ObservableObject {
             playbackRequestedDuringAudioInterruption = false
             audioSessionActivationRetryTask?.cancel()
             audioSessionActivationRetryTask = nil
+            if isVocalMixEngaged {
+                // This also prevents a still-preparing renderer from auto-starting
+                // while the audio session is interrupted.
+                bufferedVocalMixPlayer?.pause()
+                isPlaying = false
+                updateNowPlaying()
+            }
         case .ended:
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
@@ -3384,6 +3878,10 @@ final class PlayerStore: ObservableObject {
             self?.wantsPlayback = false
             self?.boundaryWaitingTrackID = nil
             self?.player.pause()
+#if os(iOS)
+            self?.bufferedVocalMixPlayer?.pause()
+#endif
+            self?.isPlaying = false
             self?.isLoading = false
             self?.updateNowPlaying()
             return .success
@@ -3406,7 +3904,7 @@ final class PlayerStore: ObservableObject {
             MPMediaItemPropertyPlaybackDuration: snapshot.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.elapsed,
             MPNowPlayingInfoPropertyPlaybackRate:
-                player.timeControlStatus == .playing ? 1.0 : 0.0,
+                isPlaying ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
         ]
         if let nowPlayingArtwork {

@@ -1,0 +1,17 @@
+include:
+  - project.yml
+
+targets:
+  InnerTubeMusic:
+    sources:
+      - path: Vendor/DiscordSocialSDK/License-Notices.txt
+        buildPhase: resources
+    dependencies:
+      - framework: Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework
+        embed: true
+    settings:
+      base:
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - ITM_DISCORD_SDK_AVAILABLE=1
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

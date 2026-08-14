@@ -1,15 +1,27 @@
 import SwiftUI
 
 struct LyricsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var lyricsStore: LyricsStore
+    @EnvironmentObject private var player: PlayerStore
     let track: Track
     let onShowArtwork: () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            header
-            content
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 14) {
+                header
+                content
+            }
+
+            vocalMixAccessory
+                .padding(.top, 60)
+                .zIndex(2)
         }
+        .animation(
+            reduceMotion ? nil : .easeInOut(duration: 0.2),
+            value: player.vocalMixPhase.isActive
+        )
         .accessibilityElement(children: .contain)
     }
 
@@ -58,7 +70,202 @@ struct LyricsView: View {
                 .accessibilityLabel("Find different lyrics")
                 .accessibilityHint("Searches for other synced lyrics versions")
             }
+
+            if showsVocalMixButton {
+                vocalMixButton
+            }
         }
+    }
+
+    private var showsVocalMixButton: Bool {
+        if case .unavailable = player.vocalMixPhase { return false }
+        return true
+    }
+
+    private var vocalMixButton: some View {
+        Button {
+            AppHaptics.lightImpact()
+            player.toggleVocalMix()
+        } label: {
+            vocalMixButtonSymbol
+                .frame(width: 48, height: 48)
+                .foregroundStyle(vocalMixTint)
+                .background {
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            if vocalMixIsActive {
+                                RoundedRectangle(cornerRadius: 16)
+                                    .fill(Color.innerTubeAccent.opacity(0.2))
+                            }
+                        }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(
+                            vocalMixIsActive
+                                ? Color.innerTubeAccent.opacity(0.75)
+                                : Color.white.opacity(0.08),
+                            lineWidth: vocalMixIsActive ? 1.5 : 1
+                        )
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Vocal Mix")
+        .accessibilityValue(vocalMixAccessibilityValue)
+        .accessibilityHint(vocalMixAccessibilityHint)
+        .accessibilityAddTraits(vocalMixIsActive ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var vocalMixButtonSymbol: some View {
+        switch player.vocalMixPhase {
+        case .unavailable, .idle:
+            Image(systemName: "mic")
+                .font(.body.weight(.semibold))
+        case .loadingModel(let progress, _):
+            if progress > 0 {
+                ProgressView(value: min(max(progress, 0), 1))
+                    .progressViewStyle(.circular)
+                    .tint(Color.innerTubeAccent)
+                    .frame(width: 21, height: 21)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(Color.innerTubeAccent)
+                    .frame(width: 21, height: 21)
+            }
+        case .buffering(let bufferedSeconds, let targetSeconds):
+            ProgressView(value: vocalMixBufferProgress(bufferedSeconds, targetSeconds))
+                .progressViewStyle(.circular)
+                .tint(Color.innerTubeAccent)
+                .frame(width: 21, height: 21)
+        case .active:
+            Image(systemName: "mic.fill")
+                .font(.body.weight(.semibold))
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.body.weight(.semibold))
+        }
+    }
+
+    @ViewBuilder
+    private var vocalMixAccessory: some View {
+        switch player.vocalMixPhase {
+        case .loadingModel(let progress, let status):
+            VocalMixStatusPill(
+                text: vocalMixModelStatus(progress: progress, status: status),
+                tint: Color.innerTubeAccent
+            )
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+        case .buffering(let bufferedSeconds, let targetSeconds):
+            VocalMixStatusPill(
+                text: vocalMixBufferStatus(bufferedSeconds, targetSeconds),
+                tint: Color.innerTubeAccent
+            )
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+        case .active:
+            VerticalVocalLevelSlider(
+                value: player.vocalLevel,
+                onChange: player.setVocalLevel,
+                onCommit: player.commitVocalLevel
+            )
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .failed(let message):
+            Button {
+                AppHaptics.lightImpact()
+                player.toggleVocalMix()
+            } label: {
+                VocalMixStatusPill(
+                    text: vocalMixFailureStatus(message),
+                    tint: .orange
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Retry Vocal Mix")
+            .accessibilityHint(message)
+        case .unavailable, .idle:
+            EmptyView()
+        }
+    }
+
+    private var vocalMixTint: Color {
+        switch player.vocalMixPhase {
+        case .active, .loadingModel, .buffering:
+            return .innerTubeAccent
+        case .failed:
+            return .orange
+        case .unavailable, .idle:
+            return .primary
+        }
+    }
+
+    private var vocalMixIsActive: Bool {
+        if case .active = player.vocalMixPhase { return true }
+        return false
+    }
+
+    private var vocalMixAccessibilityValue: String {
+        switch player.vocalMixPhase {
+        case .unavailable:
+            return "Unavailable"
+        case .idle:
+            return "Off"
+        case .loadingModel(let progress, let status):
+            guard progress > 0 else { return status }
+            let percentage = Int((min(max(progress, 0), 1) * 100).rounded())
+            return "\(status), \(percentage) percent"
+        case .buffering(let bufferedSeconds, let targetSeconds):
+            return vocalMixBufferStatus(bufferedSeconds, targetSeconds)
+        case .active:
+            return "Vocals at \(Int((min(max(player.vocalLevel, 0), 1) * 100).rounded())) percent"
+        case .failed(let message):
+            return "Could not prepare. \(message)"
+        }
+    }
+
+    private var vocalMixAccessibilityHint: String {
+        switch player.vocalMixPhase {
+        case .unavailable:
+            return ""
+        case .idle:
+            return "Prepares this song so you can lower its vocals"
+        case .loadingModel, .buffering:
+            return "Cancels vocal preparation"
+        case .active:
+            return "Switches between full and reduced vocals"
+        case .failed:
+            return "Tries to prepare the song again"
+        }
+    }
+
+    private func vocalMixModelStatus(progress: Double, status: String) -> String {
+        let trimmedStatus = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = trimmedStatus.isEmpty ? "Preparing vocals" : trimmedStatus
+        guard progress > 0 else { return label }
+        let percentage = Int((min(max(progress, 0), 1) * 100).rounded())
+        return "\(label) · \(percentage)%"
+    }
+
+    private func vocalMixFailureStatus(_ message: String) -> String {
+        let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedMessage.isEmpty
+            ? "Vocal Mix unavailable · Retry"
+            : "\(trimmedMessage) · Retry"
+    }
+
+    private func vocalMixBufferProgress(_ bufferedSeconds: Double, _ targetSeconds: Double) -> Double {
+        guard targetSeconds > 0 else { return 0 }
+        return min(max(bufferedSeconds / targetSeconds, 0), 1)
+    }
+
+    private func vocalMixBufferStatus(_ bufferedSeconds: Double, _ targetSeconds: Double) -> String {
+        let buffered = max(0, Int(bufferedSeconds.rounded(.down)))
+        let target = max(1, Int(targetSeconds.rounded(.up)))
+        return "Buffering vocals · \(buffered) of \(target) seconds"
     }
 
     private var showsChangeLyricsButton: Bool {
@@ -232,6 +439,116 @@ struct LyricsView: View {
 
     private func startBroaderSearch() {
         Task { await lyricsStore.searchBroader(track) }
+    }
+}
+
+private struct VocalMixStatusPill: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.45)))
+            .frame(maxWidth: 210, alignment: .trailing)
+    }
+}
+
+private struct VerticalVocalLevelSlider: View {
+    let value: Double
+    let onChange: (Double) -> Void
+    let onCommit: () -> Void
+
+    private var normalizedValue: Double {
+        min(max(value, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let trackTop: CGFloat = 32
+            let trackBottom = max(trackTop + 1, geometry.size.height - 13)
+            let trackHeight = trackBottom - trackTop
+            let thumbY = trackBottom - (trackHeight * CGFloat(normalizedValue))
+            let fillHeight = trackHeight * CGFloat(normalizedValue)
+
+            ZStack {
+                Text("\(Int((normalizedValue * 100).rounded()))%")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .position(x: geometry.size.width / 2, y: 14)
+
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: 7, height: trackHeight)
+                    .position(x: geometry.size.width / 2, y: trackTop + trackHeight / 2)
+
+                if fillHeight > 0 {
+                    Capsule()
+                        .fill(Color.innerTubeAccent)
+                        .frame(width: 7, height: fillHeight)
+                        .position(x: geometry.size.width / 2, y: trackBottom - fillHeight / 2)
+                }
+
+                Circle()
+                    .fill(.white)
+                    .frame(width: 24, height: 24)
+                    .overlay(Circle().stroke(Color.innerTubeAccent.opacity(0.8), lineWidth: 2))
+                    .shadow(color: .black.opacity(0.28), radius: 4, y: 2)
+                    .position(x: geometry.size.width / 2, y: thumbY)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        updateValue(for: gesture.location.y, trackTop: trackTop, trackBottom: trackBottom)
+                    }
+                    .onEnded { gesture in
+                        updateValue(
+                            for: gesture.location.y,
+                            trackTop: trackTop,
+                            trackBottom: trackBottom
+                        )
+                        onCommit()
+                        AppHaptics.selection()
+                    }
+            )
+        }
+        .frame(width: 48, height: 136)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24)
+                .stroke(Color.innerTubeAccent.opacity(0.55), lineWidth: 1.5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Vocal level")
+        .accessibilityValue("\(Int((normalizedValue * 100).rounded())) percent")
+        .accessibilityHint("Adjusts how much of the lead vocal remains")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                onChange(min(1, normalizedValue + 0.1))
+                onCommit()
+                AppHaptics.selection()
+            case .decrement:
+                onChange(max(0, normalizedValue - 0.1))
+                onCommit()
+                AppHaptics.selection()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func updateValue(for y: CGFloat, trackTop: CGFloat, trackBottom: CGFloat) {
+        let clampedY = min(max(y, trackTop), trackBottom)
+        let availableHeight = max(1, trackBottom - trackTop)
+        onChange(Double(1 - ((clampedY - trackTop) / availableHeight)))
     }
 }
 

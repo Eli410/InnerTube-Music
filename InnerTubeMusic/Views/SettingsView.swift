@@ -36,7 +36,14 @@ struct SettingsView: View {
                 Section {
                     LabeledContent("Status", value: discordPresence.statusText)
 
-                    if discordPresence.isLinked {
+                    if !discordPresence.isAvailable {
+                        Label(
+                            "Install the Discord Social SDK to enable this integration",
+                            systemImage: "shippingbox"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    } else if discordPresence.isLinked {
                         Toggle(
                             "Share Listening Activity",
                             isOn: $settings.discordPresenceEnabled
@@ -86,7 +93,9 @@ struct SettingsView: View {
                     Text("Discord")
                 } footer: {
                     Text(
-                        "When enabled, your current song, artists, cover art, playback time, and active synced lyric line are shared publicly through Discord activity."
+                        discordPresence.isAvailable
+                            ? "When enabled, your current song, artists, cover art, playback time, and active synced lyric line are shared publicly through Discord activity."
+                            : "Discord is optional and requires its separately downloaded Social SDK."
                     )
                 }
 

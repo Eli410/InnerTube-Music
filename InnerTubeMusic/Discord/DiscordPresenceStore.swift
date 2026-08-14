@@ -52,6 +52,10 @@ final class DiscordPresenceStore: ObservableObject {
     @Published private(set) var isReady = false
     @Published private(set) var errorMessage: String?
 
+    var isAvailable: Bool {
+        ITMDiscordSDKBridge.isAvailable
+    }
+
     var isBusy: Bool {
         switch phase {
         case .authorizing, .connecting, .disconnecting:
@@ -62,7 +66,8 @@ final class DiscordPresenceStore: ObservableObject {
     }
 
     var statusText: String {
-        switch phase {
+        guard isAvailable else { return "Not included in this build" }
+        return switch phase {
         case .unlinked:
             "Not connected"
         case .linked:
@@ -129,6 +134,13 @@ final class DiscordPresenceStore: ObservableObject {
         self.applicationID = applicationID
         bridge = ITMDiscordSDKBridge(applicationID: applicationID)
 
+        guard isAvailable else {
+            settings.discordPresenceEnabled = false
+            phase = .failed
+            errorMessage = "Install the Discord Social SDK and regenerate the project to enable Discord."
+            return
+        }
+
         configureBridgeCallbacks()
         restoreCredentials()
         observePlayback()
@@ -147,6 +159,11 @@ final class DiscordPresenceStore: ObservableObject {
     }
 
     func connect() {
+        guard isAvailable else {
+            phase = .failed
+            errorMessage = "Discord support is not included in this build."
+            return
+        }
         guard applicationID != 0 else {
             phase = .failed
             errorMessage = "Discord is not configured for this build."

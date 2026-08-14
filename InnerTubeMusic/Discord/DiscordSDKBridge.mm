@@ -1,7 +1,16 @@
 #import "DiscordSDKBridge.h"
 
+#ifndef ITM_DISCORD_SDK_AVAILABLE
+#define ITM_DISCORD_SDK_AVAILABLE 0
+#endif
+
+#if ITM_DISCORD_SDK_AVAILABLE
+#if !__has_include(<discord_partner_sdk/discordpp.h>)
+#error "Discord SDK build enabled, but discordpp.h is unavailable. Regenerate after installing a complete SDK."
+#endif
 #define DISCORDPP_IMPLEMENTATION
 #include <discord_partner_sdk/discordpp.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +23,7 @@ NSString * const ITMDiscordSDKErrorDomain = @"com.eli.innertubemusic.discord-sdk
 NSString * const ITMDiscordRetryableErrorKey = @"DiscordRetryable";
 NSString * const ITMDiscordRetryAfterErrorKey = @"DiscordRetryAfter";
 
+#if ITM_DISCORD_SDK_AVAILABLE
 namespace {
 
 NSString *NSStringFromDiscordString(const std::string& value)
@@ -117,6 +127,7 @@ void DispatchToMain(dispatch_block_t block)
 }
 
 } // namespace
+#endif
 
 @implementation ITMDiscordPresencePayload
 
@@ -145,6 +156,8 @@ void DispatchToMain(dispatch_block_t block)
 
 @end
 
+#if ITM_DISCORD_SDK_AVAILABLE
+
 @implementation ITMDiscordSDKBridge {
     uint64_t _applicationID;
     std::shared_ptr<discordpp::Client> _client;
@@ -154,6 +167,11 @@ void DispatchToMain(dispatch_block_t block)
     uint64_t _connectionGeneration;
     BOOL _stopPumpWhenDisconnected;
     uint64_t _disconnectRequestGeneration;
+}
+
++ (BOOL)isAvailable
+{
+    return YES;
 }
 
 - (instancetype)initWithApplicationID:(uint64_t)applicationID
@@ -646,3 +664,88 @@ void DispatchToMain(dispatch_block_t block)
 }
 
 @end
+
+#else
+
+namespace {
+
+NSError *DiscordSDKUnavailableError()
+{
+    return [NSError errorWithDomain:ITMDiscordSDKErrorDomain
+                               code:1199
+                           userInfo:@{
+        NSLocalizedDescriptionKey:
+            @"Discord support is not included in this build. Install the Discord Social SDK and regenerate the Xcode project."
+    }];
+}
+
+} // namespace
+
+@implementation ITMDiscordSDKBridge
+
++ (BOOL)isAvailable
+{
+    return NO;
+}
+
+- (instancetype)initWithApplicationID:(uint64_t)applicationID
+{
+    return [super init];
+}
+
+- (BOOL)isReady
+{
+    return NO;
+}
+
+- (void)authorizeWithCompletion:(ITMDiscordTokenCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(nil, nil, 0, DiscordSDKUnavailableError());
+}
+
+- (void)connectWithAccessToken:(NSString *)accessToken
+                    completion:(ITMDiscordOperationCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(DiscordSDKUnavailableError());
+}
+
+- (void)refreshWithToken:(NSString *)refreshToken
+              completion:(ITMDiscordTokenCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(nil, nil, 0, DiscordSDKUnavailableError());
+}
+
+- (void)revokeToken:(NSString *)token
+          completion:(ITMDiscordOperationCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(DiscordSDKUnavailableError());
+}
+
+- (void)updatePresence:(ITMDiscordPresencePayload *)presence
+            completion:(ITMDiscordOperationCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(DiscordSDKUnavailableError());
+}
+
+- (void)clearPresence
+{
+}
+
+- (void)openConnectedGamesSettingsWithCompletion:(ITMDiscordOperationCompletion)completion
+{
+    NSParameterAssert(completion);
+    completion(DiscordSDKUnavailableError());
+}
+
+- (void)shutdown
+{
+}
+
+@end
+
+#endif

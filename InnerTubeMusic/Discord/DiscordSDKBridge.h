@@ -51,6 +51,7 @@ typedef void (^ITMDiscordOperationCompletion)(NSError * _Nullable error);
 
 @interface ITMDiscordSDKBridge : NSObject
 
+@property(class, nonatomic, readonly, getter=isAvailable) BOOL available;
 @property (nonatomic, copy, nullable) void (^connectionStateHandler)(
     ITMDiscordConnectionState state,
     NSError * _Nullable error

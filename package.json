@@ -6,6 +6,7 @@
   },
   "scripts": {
     "test": "npm run test:automix && npm run test:metadata && npm run test:suggestions",
+    "generate:xcode": "./scripts/generate-project.sh",
     "build:bridge": "esbuild WebBridge/index.js --bundle --minify --format=iife --platform=browser --target=safari16 --outfile=InnerTubeMusic/Resources/youtube-bridge.js",
     "test:automix": "esbuild scripts/test-automix-session.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-automix-session-test.mjs && node /tmp/innertube-music-automix-session-test.mjs",
     "test:metadata": "esbuild scripts/test-metadata.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-metadata-test.mjs && node /tmp/innertube-music-metadata-test.mjs",

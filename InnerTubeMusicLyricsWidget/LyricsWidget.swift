@@ -1,9 +1,176 @@
+import ImageIO
 import SwiftUI
+import UIKit
 import WidgetKit
 
 private struct LyricsWidgetEntry: TimelineEntry {
     let date: Date
     let presentation: LyricsWidgetPresentation
+    let artwork: UIImage?
+}
+
+private enum LyricsWidgetArtworkLoader {
+    private static let maximumArtworkBytes = 8 * 1_024 * 1_024
+    private static let maximumArtworkPixelSize = 192
+
+    private static let cache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 12 * maximumArtworkPixelSize * maximumArtworkPixelSize * 4
+        return cache
+    }()
+
+    static func load(
+        from urlString: String?,
+        completion: @escaping (UIImage?) -> Void
+    ) {
+        guard let urlString,
+              let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https" else {
+            completion(nil)
+            return
+        }
+
+        if let cachedImage = cache.object(forKey: url as NSURL) {
+            completion(cachedImage)
+            return
+        }
+
+        LyricsWidgetArtworkDownload(
+            url: url,
+            maximumBytes: maximumArtworkBytes
+        ) { image in
+            if let image {
+                cache.setObject(
+                    image,
+                    forKey: url as NSURL,
+                    cost: maximumArtworkPixelSize * maximumArtworkPixelSize * 4
+                )
+            }
+            completion(image)
+        }
+        .start()
+    }
+
+    static func downsampledImage(from data: Data) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData,
+            sourceOptions
+        ) else { return nil }
+
+        let thumbnailOptions = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maximumArtworkPixelSize
+        ] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            thumbnailOptions
+        ) else { return nil }
+        return UIImage(cgImage: thumbnail)
+    }
+}
+
+private final class LyricsWidgetArtworkDownload: NSObject,
+    URLSessionDownloadDelegate {
+    private let url: URL
+    private let maximumBytes: Int64
+    private let completion: (UIImage?) -> Void
+    private var session: URLSession?
+    private var didFinish = false
+
+    init(
+        url: URL,
+        maximumBytes: Int,
+        completion: @escaping (UIImage?) -> Void
+    ) {
+        self.url = url
+        self.maximumBytes = Int64(maximumBytes)
+        self.completion = completion
+    }
+
+    func start() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .returnCacheDataElseLoad
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 12
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = URLCache(
+            memoryCapacity: 4 * 1_024 * 1_024,
+            diskCapacity: 20 * 1_024 * 1_024
+        )
+
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        let session = URLSession(
+            configuration: configuration,
+            delegate: self,
+            delegateQueue: nil
+        )
+        self.session = session
+        session.downloadTask(with: request).resume()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesWritten <= maximumBytes,
+              totalBytesExpectedToWrite == NSURLSessionTransferSizeUnknown ||
+                totalBytesExpectedToWrite <= maximumBytes else {
+            downloadTask.cancel()
+            finish(with: nil)
+            return
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        guard let response = downloadTask.response as? HTTPURLResponse,
+              (200...299).contains(response.statusCode),
+              response.expectedContentLength == NSURLSessionTransferSizeUnknown ||
+                response.expectedContentLength <= maximumBytes,
+              let fileSize = try? location.resourceValues(
+                forKeys: [.fileSizeKey]
+              ).fileSize,
+              fileSize <= maximumBytes,
+              let data = try? Data(contentsOf: location, options: .mappedIfSafe),
+              let image = LyricsWidgetArtworkLoader.downsampledImage(
+                from: data
+              ) else {
+            finish(with: nil)
+            return
+        }
+        finish(with: image)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if error != nil {
+            finish(with: nil)
+        }
+    }
+
+    private func finish(with image: UIImage?) {
+        guard !didFinish else { return }
+        didFinish = true
+        completion(image)
+        session?.finishTasksAndInvalidate()
+        session = nil
+    }
 }
 
 private struct LyricsWidgetRow: Equatable, Identifiable {
@@ -24,11 +191,19 @@ private struct LyricsWidgetRow: Equatable, Identifiable {
 }
 
 private struct LyricsWidgetProvider: TimelineProvider {
+    private static let artworkRetryInterval: TimeInterval = 90
+    private static let maximumArtworkRedirectAttempts = 2
+
     func placeholder(in context: Context) -> LyricsWidgetEntry {
         LyricsWidgetEntry(
             date: Date(),
             presentation: LyricsWidgetPresentation(
                 phase: .available,
+                track: LyricsWidgetSnapshot.TrackMetadata(
+                    title: "Current Song",
+                    artist: "Artist Name",
+                    artworkURL: nil
+                ),
                 currentCue: LyricsWidgetPresentedCue(
                     id: LyricsWidgetPresentedCue.ID(
                         trackID: "preview",
@@ -55,7 +230,8 @@ private struct LyricsWidgetProvider: TimelineProvider {
                         text: "Followed by one more line"
                     )
                 ]
-            )
+            ),
+            artwork: nil
         )
     }
 
@@ -68,22 +244,66 @@ private struct LyricsWidgetProvider: TimelineProvider {
             return
         }
 
-        let date = Date()
-        let snapshot = freshSnapshot(at: date)
-        completion(
-            LyricsWidgetEntry(
-                date: date,
-                presentation: snapshot.presentation(at: date)
+        prepareCurrentSnapshot { date, snapshot, artwork in
+            completion(
+                LyricsWidgetEntry(
+                    date: date,
+                    presentation: snapshot.presentation(at: date),
+                    artwork: artwork
+                )
             )
-        )
+        }
     }
 
     func getTimeline(
         in context: Context,
         completion: @escaping (Timeline<LyricsWidgetEntry>) -> Void
     ) {
+        prepareCurrentSnapshot { date, snapshot, artwork in
+            completion(
+                makeTimeline(
+                    from: snapshot,
+                    at: date,
+                    artwork: artwork
+                )
+            )
+        }
+    }
+
+    private func prepareCurrentSnapshot(
+        attempt: Int = 0,
+        completion: @escaping (Date, LyricsWidgetSnapshot, UIImage?) -> Void
+    ) {
         let date = Date()
         let snapshot = freshSnapshot(at: date)
+        let artworkURL = snapshot.track?.artworkURL
+
+        LyricsWidgetArtworkLoader.load(from: artworkURL) { artwork in
+            let latestDate = Date()
+            let latestSnapshot = self.freshSnapshot(at: latestDate)
+            let latestArtworkURL = latestSnapshot.track?.artworkURL
+
+            guard latestArtworkURL != artworkURL else {
+                completion(latestDate, latestSnapshot, artwork)
+                return
+            }
+
+            guard attempt < Self.maximumArtworkRedirectAttempts else {
+                completion(latestDate, latestSnapshot, nil)
+                return
+            }
+            self.prepareCurrentSnapshot(
+                attempt: attempt + 1,
+                completion: completion
+            )
+        }
+    }
+
+    private func makeTimeline(
+        from snapshot: LyricsWidgetSnapshot,
+        at date: Date,
+        artwork: UIImage?
+    ) -> Timeline<LyricsWidgetEntry> {
         let expirationDate = snapshot.expirationDate
         var changeDates = snapshot
             .futureChangeDates(after: date, limit: 1_000)
@@ -107,18 +327,28 @@ private struct LyricsWidgetProvider: TimelineProvider {
         var entries = ([date] + changeDates).map { entryDate in
             LyricsWidgetEntry(
                 date: entryDate,
-                presentation: snapshot.presentation(at: entryDate)
+                presentation: snapshot.presentation(at: entryDate),
+                artwork: artwork
             )
         }
         if expirationDate.timeIntervalSince(date) > 0.05 {
             entries.append(
                 LyricsWidgetEntry(
                     date: expirationDate,
-                    presentation: LyricsWidgetPresentation(phase: .idle)
+                    presentation: LyricsWidgetPresentation(phase: .idle),
+                    artwork: nil
                 )
             )
         }
-        completion(Timeline(entries: entries, policy: .never))
+        let policy: TimelineReloadPolicy
+        if artwork == nil, snapshot.track?.artworkURL != nil {
+            policy = .after(
+                date.addingTimeInterval(Self.artworkRetryInterval)
+            )
+        } else {
+            policy = .never
+        }
+        return Timeline(entries: entries, policy: policy)
     }
 
     private func freshSnapshot(at date: Date) -> LyricsWidgetSnapshot {
@@ -162,7 +392,8 @@ private struct LyricsWidgetEntryView: View {
             ? widgetContentMargins
             : EdgeInsets(top: 5, leading: 6, bottom: 5, trailing: 6)
 
-        guard entry.presentation.phase == .available else { return margins }
+        guard entry.presentation.phase == .available ||
+                entry.presentation.track != nil else { return margins }
         return EdgeInsets(
             top: 6,
             leading: margins.leading,
@@ -173,6 +404,23 @@ private struct LyricsWidgetEntryView: View {
 
     @ViewBuilder
     private var content: some View {
+        if let track = entry.presentation.track {
+            VStack(alignment: .leading, spacing: trackHeaderSpacing) {
+                trackHeader(track)
+                phaseContent
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .topLeading
+                    )
+            }
+        } else {
+            phaseContent
+        }
+    }
+
+    @ViewBuilder
+    private var phaseContent: some View {
         switch entry.presentation.phase {
         case .available:
             lyricContent
@@ -183,6 +431,135 @@ private struct LyricsWidgetEntryView: View {
         case .idle:
             statusContent("Play music for lyrics", symbol: "music.note")
         }
+    }
+
+    private func trackHeader(
+        _ track: LyricsWidgetSnapshot.TrackMetadata
+    ) -> some View {
+        HStack(spacing: trackArtworkSpacing) {
+            trackArtwork
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(track.title.isEmpty ? "Unknown Title" : track.title)
+                    .font(trackTitleFont)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .allowsTightening(true)
+                    .shadow(color: .black.opacity(0.75), radius: 1.5)
+
+                if !track.artist.isEmpty {
+                    Text(track.artist)
+                        .font(trackArtistFont)
+                        .foregroundStyle(Color.white.opacity(0.68))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .allowsTightening(true)
+                        .shadow(color: .black.opacity(0.75), radius: 1.5)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(trackAccessibilityLabel(for: track))
+    }
+
+    private var trackArtwork: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color.indigo.opacity(0.95),
+                    Color.black.opacity(0.9)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            if let artwork = entry.artwork {
+                Image(uiImage: artwork)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "music.note")
+                    .font(.system(size: trackArtworkSize * 0.4, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.78))
+            }
+        }
+        .frame(width: trackArtworkSize, height: trackArtworkSize)
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: trackArtworkCornerRadius,
+                style: .continuous
+            )
+        )
+        .overlay {
+            RoundedRectangle(
+                cornerRadius: trackArtworkCornerRadius,
+                style: .continuous
+            )
+            .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var trackArtworkSize: CGFloat {
+        switch widgetFamily {
+        case .systemLarge:
+            return 48
+        case .systemMedium:
+            return 34
+        default:
+            return 32
+        }
+    }
+
+    private var trackArtworkCornerRadius: CGFloat {
+        switch widgetFamily {
+        case .systemLarge:
+            return 9
+        default:
+            return 7
+        }
+    }
+
+    private var trackArtworkSpacing: CGFloat {
+        widgetFamily == .systemLarge ? 10 : 7
+    }
+
+    private var trackHeaderSpacing: CGFloat {
+        widgetFamily == .systemLarge ? 10 : 6
+    }
+
+    private var trackTitleFont: Font {
+        switch widgetFamily {
+        case .systemLarge:
+            return .headline
+        case .systemMedium:
+            return .subheadline
+        default:
+            return .caption
+        }
+    }
+
+    private var trackArtistFont: Font {
+        switch widgetFamily {
+        case .systemLarge:
+            return .subheadline
+        case .systemMedium:
+            return .caption
+        default:
+            return .caption2
+        }
+    }
+
+    private func trackAccessibilityLabel(
+        for track: LyricsWidgetSnapshot.TrackMetadata
+    ) -> Text {
+        let title = track.title.isEmpty ? "Unknown Title" : track.title
+        guard !track.artist.isEmpty else { return Text(title) }
+        return Text("\(title), by \(track.artist)")
     }
 
     @ViewBuilder

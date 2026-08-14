@@ -38,6 +38,12 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
         case failed
     }
 
+    struct TrackMetadata: Codable, Equatable {
+        let title: String
+        let artist: String
+        let artworkURL: String?
+    }
+
     struct Cue: Codable, Equatable {
         let text: String
         let startTime: Double
@@ -67,6 +73,7 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
     let version: Int
     let phase: Phase
     let trackID: String?
+    let track: TrackMetadata?
     let isPlaying: Bool
     let isLoading: Bool
     let updatedAt: Date
@@ -78,6 +85,7 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
     init(
         phase: Phase,
         trackID: String?,
+        track: TrackMetadata? = nil,
         isPlaying: Bool,
         isLoading: Bool,
         updatedAt: Date? = nil,
@@ -89,6 +97,7 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
         version = Self.schemaVersion
         self.phase = phase
         self.trackID = trackID
+        self.track = track
         self.isPlaying = isPlaying
         self.isLoading = isLoading
         self.updatedAt = updatedAt ?? anchorDate
@@ -107,6 +116,7 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
         LyricsWidgetSnapshot(
             phase: .idle,
             trackID: nil,
+            track: nil,
             isPlaying: false,
             isLoading: false,
             updatedAt: date,
@@ -131,12 +141,12 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
         }
 
         guard phase == .available, !cues.isEmpty else {
-            return LyricsWidgetPresentation(phase: phase)
+            return LyricsWidgetPresentation(phase: phase, track: track)
         }
 
         let elapsed = elapsed(at: date)
         if duration > 0, elapsed >= max(duration - 0.05, 0) {
-            return LyricsWidgetPresentation(phase: .available)
+            return LyricsWidgetPresentation(phase: .available, track: track)
         }
 
         let nextIndex = firstCueIndex(startingAfter: elapsed)
@@ -175,6 +185,7 @@ struct LyricsWidgetSnapshot: Codable, Equatable {
 
         return LyricsWidgetPresentation(
             phase: .available,
+            track: track,
             previousCue: previousCue,
             currentCue: currentCue,
             upcomingCues: upcomingCues
@@ -272,17 +283,20 @@ struct LyricsWidgetPresentation: Equatable {
     static let visibleSlotCount = 3
 
     let phase: LyricsWidgetSnapshot.Phase
+    let track: LyricsWidgetSnapshot.TrackMetadata?
     let previousCue: LyricsWidgetPresentedCue?
     let currentCue: LyricsWidgetPresentedCue?
     let upcomingCues: [LyricsWidgetPresentedCue]
 
     init(
         phase: LyricsWidgetSnapshot.Phase,
+        track: LyricsWidgetSnapshot.TrackMetadata? = nil,
         previousCue: LyricsWidgetPresentedCue? = nil,
         currentCue: LyricsWidgetPresentedCue? = nil,
         upcomingCues: [LyricsWidgetPresentedCue] = []
     ) {
         self.phase = phase
+        self.track = track
         self.previousCue = previousCue
         self.currentCue = currentCue
         self.upcomingCues = upcomingCues
