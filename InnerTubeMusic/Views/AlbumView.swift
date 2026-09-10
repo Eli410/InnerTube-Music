@@ -3,7 +3,6 @@ import SwiftUI
 struct AlbumView: View {
     @EnvironmentObject private var youtube: YouTubeService
     @EnvironmentObject private var player: PlayerStore
-    @EnvironmentObject private var library: LibraryStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var detail: AlbumDetail?
     @State private var isLoading = true
@@ -199,10 +198,8 @@ struct AlbumView: View {
                                 .frame(width: 24, alignment: .trailing)
                                 .accessibilityHidden(true)
 
-                            TrackRow(track: track, isFavorite: library.contains(track)) {
+                            TrackRow(track: track) {
                                 player.play(track, in: tracks)
-                            } favoriteAction: {
-                                library.toggle(track)
                             } queueAction: {
                                 player.addToQueue(track)
                             }

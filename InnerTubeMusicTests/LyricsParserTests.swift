@@ -290,6 +290,260 @@ final class LyricsParserTests: XCTestCase {
             playbackIsReady: true,
             playbackIsPlaying: false
         ))
+        XCTAssertFalse(PlayerStore.allowsQueuePrefetch(
+            playbackIsReady: false,
+            playbackIsPlaying: false
+        ))
+    }
+
+    @MainActor
+    func testNowPlayingPersistentIDIsStableAndContentSpecific() {
+        XCTAssertEqual(
+            PlayerStore.nowPlayingPersistentID(for: "video-id"),
+            4_703_335_890_172_325_150
+        )
+        XCTAssertNotEqual(
+            PlayerStore.nowPlayingPersistentID(for: "video-id"),
+            PlayerStore.nowPlayingPersistentID(for: "next-video-id")
+        )
+    }
+
+    @MainActor
+    func testRepeatedSelectionCoalescesOnlyDuringTheSameActiveStartup() {
+        XCTAssertTrue(PlayerStore.shouldCoalescePlaybackSelection(
+            requestedTrackID: "same",
+            currentTrackID: "same",
+            wantsPlayback: true,
+            isPlaying: false,
+            activeLoadTrackID: "same"
+        ))
+        XCTAssertFalse(PlayerStore.shouldCoalescePlaybackSelection(
+            requestedTrackID: "new",
+            currentTrackID: "same",
+            wantsPlayback: true,
+            isPlaying: false,
+            activeLoadTrackID: "same"
+        ))
+        XCTAssertFalse(PlayerStore.shouldCoalescePlaybackSelection(
+            requestedTrackID: "same",
+            currentTrackID: "same",
+            wantsPlayback: false,
+            isPlaying: false,
+            activeLoadTrackID: "same"
+        ))
+        XCTAssertFalse(PlayerStore.shouldCoalescePlaybackSelection(
+            requestedTrackID: "same",
+            currentTrackID: "same",
+            wantsPlayback: true,
+            isPlaying: true,
+            activeLoadTrackID: nil
+        ))
+    }
+
+    @MainActor
+    func testPreparedSuccessorPromotionRequiresExactQueueAndCacheIdentity() {
+        let matches = PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        )
+        XCTAssertTrue(matches)
+
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2,
+            itemHasFailed: true
+        ))
+
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "other",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "other-current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: nil,
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 3,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: nil,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "wrong-predecessor",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 8,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 2,
+            preparedPlaybackCacheGeneration: 2
+        ))
+        XCTAssertFalse(PlayerStore.canPromotePreparedSuccessor(
+            requestedTrackID: "next",
+            preparedTrackID: "next",
+            currentTrackID: "current",
+            predecessorTrackID: "current",
+            currentQueueIndex: 4,
+            targetQueueIndex: 4,
+            queueStructureRevision: 7,
+            preparedQueueStructureRevision: 7,
+            playbackCacheGeneration: 3,
+            preparedPlaybackCacheGeneration: 2
+        ))
+    }
+
+    @MainActor
+    func testAudibleEstimateAddsRouteLatencyToMediaAdvance() {
+        XCTAssertEqual(
+            PlayerStore.estimatedAudibleOutputMilliseconds(
+                firstMediaAdvanceMilliseconds: 100,
+                routeOutputLatencySeconds: 1.4
+            ),
+            1_500,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            PlayerStore.estimatedAudibleOutputMilliseconds(
+                firstMediaAdvanceMilliseconds: 100,
+                routeOutputLatencySeconds: -1
+            ),
+            100,
+            accuracy: 0.001
+        )
+    }
+
+    @MainActor
+    func testImmediatePlaybackReadinessRequiresReadyItemAndBufferedAudio() {
+        XCTAssertFalse(PlayerStore.hasImmediatePlaybackReadiness(
+            isReadyToPlay: false,
+            bufferedSecondsFromStart: 2
+        ))
+        XCTAssertFalse(PlayerStore.hasImmediatePlaybackReadiness(
+            isReadyToPlay: true,
+            bufferedSecondsFromStart: 0
+        ))
+        XCTAssertFalse(PlayerStore.hasImmediatePlaybackReadiness(
+            isReadyToPlay: true,
+            bufferedSecondsFromStart: 0.49
+        ))
+        XCTAssertTrue(PlayerStore.hasImmediatePlaybackReadiness(
+            isReadyToPlay: true,
+            bufferedSecondsFromStart: 0.5
+        ))
+        XCTAssertFalse(PlayerStore.hasImmediatePlaybackReadiness(
+            isReadyToPlay: true,
+            bufferedSecondsFromStart: .nan
+        ))
+    }
+
+    @MainActor
+    func testPlaybackOutputConfirmationRequiresDeadlineItemAndActiveTransport() {
+        let confirms: (Double, Bool, Bool, Bool) -> Bool = {
+            elapsed, observedMedia, itemMatches, transportActive in
+            PlayerStore.confirmsPlaybackOutputDeadline(
+                firstMediaAdvanceWasObserved: observedMedia,
+                elapsedMilliseconds: elapsed,
+                estimatedAudibleMilliseconds: 2_100,
+                routeIOBufferMilliseconds: 20,
+                currentItemMatches: itemMatches,
+                transportIsActive: transportActive
+            )
+        }
+
+        XCTAssertFalse(confirms(500, true, true, true))
+        XCTAssertTrue(confirms(2_120, true, true, true))
+        XCTAssertFalse(confirms(2_120, false, true, true))
+        XCTAssertFalse(confirms(2_120, true, false, true))
+        XCTAssertFalse(confirms(2_120, true, true, false))
+    }
+
+    @MainActor
+    func testUnavailableCatalogVideoIsTerminalForStreamRetries() {
+        XCTAssertTrue(PlayerStore.isTerminalPlaybackResolutionError(
+            YouTubeServiceError.videoUnavailable("This video is unavailable")
+        ))
+        XCTAssertFalse(PlayerStore.isTerminalPlaybackResolutionError(
+            YouTubeServiceError.message("Streaming data not available")
+        ))
+        XCTAssertFalse(PlayerStore.isTerminalPlaybackResolutionError(
+            URLError(.timedOut)
+        ))
     }
 
     func testProgressiveLoaderRespondsWithCachedSliceBeforeNetworkRemainder() throws {
@@ -369,19 +623,268 @@ final class LyricsParserTests: XCTestCase {
     }
 
     @MainActor
-    func testSourceOnlyProgressivePrefetchStillNeedsPrefixRetry() {
+    func testQueuePrefetchIncludesEveryUniqueUpcomingTrack() {
+        let current = Track(
+            id: "current",
+            title: "Current",
+            artist: "Artist",
+            artworkURL: "",
+            duration: 180
+        )
+        let first = Track(
+            id: "first",
+            title: "First",
+            artist: "Artist",
+            artworkURL: "",
+            duration: 180
+        )
+        let second = Track(
+            id: "second",
+            title: "Second",
+            artist: "Artist",
+            artworkURL: "",
+            duration: 180
+        )
+        let third = Track(
+            id: "third",
+            title: "Third",
+            artist: "Artist",
+            artworkURL: "",
+            duration: 180
+        )
+
+        let candidates = PlayerStore.queuePrefetchCandidates(
+            from: [current, first, second, first, third]
+        )
+
+        XCTAssertEqual(candidates.map(\.id), ["first", "second", "third"])
+    }
+
+    @MainActor
+    func testQueuePrefetchIncludesFiveUniqueAutomixTracks() {
+        func track(_ id: String) -> Track {
+            Track(
+                id: id,
+                title: id,
+                artist: "Artist",
+                artworkURL: "",
+                duration: 180
+            )
+        }
+
+        let automixIDs = Set((1...6).map { "automix-\($0)" })
+        let candidates = PlayerStore.queuePrefetchCandidates(
+            from: [
+                track("current"),
+                track("regular"),
+                track("automix-1"),
+                track("automix-2"),
+                track("automix-2"),
+                track("automix-3"),
+                track("automix-4"),
+                track("automix-5"),
+                track("automix-6")
+            ],
+            automixTrackIDs: automixIDs,
+            maximumAutomixCount: 5
+        )
+
+        XCTAssertEqual(
+            candidates.map(\.id),
+            [
+                "regular",
+                "automix-1",
+                "automix-2",
+                "automix-3",
+                "automix-4",
+                "automix-5"
+            ]
+        )
+    }
+
+    @MainActor
+    func testProgressivePrefetchIsFullyWarmOnlyAfterTheWholeResourceIsCached() {
         XCTAssertFalse(PlayerStore.isQueuePlaybackFullyWarmed(
             delivery: .progressive,
-            hasCachedPrefix: false
+            cachedByteCount: 0,
+            contentLength: 1_000_000
+        ))
+        XCTAssertFalse(PlayerStore.isQueuePlaybackFullyWarmed(
+            delivery: .progressive,
+            cachedByteCount: 250_000,
+            contentLength: 1_000_000
         ))
         XCTAssertTrue(PlayerStore.isQueuePlaybackFullyWarmed(
             delivery: .progressive,
-            hasCachedPrefix: true
+            cachedByteCount: 1_000_000,
+            contentLength: 1_000_000
         ))
         XCTAssertTrue(PlayerStore.isQueuePlaybackFullyWarmed(
             delivery: .hls,
-            hasCachedPrefix: false
+            cachedByteCount: 0,
+            contentLength: 0
         ))
+    }
+
+    @MainActor
+    func testProgressiveSuccessorWaitsForCompleteMediaUnlessUsingFallback() {
+        XCTAssertFalse(PlayerStore.canPrepareQueueSuccessor(
+            delivery: .progressive,
+            hasCompleteCachedMedia: false,
+            allowsSourceOnlyProgressive: false
+        ))
+        XCTAssertTrue(PlayerStore.canPrepareQueueSuccessor(
+            delivery: .progressive,
+            hasCompleteCachedMedia: true,
+            allowsSourceOnlyProgressive: false
+        ))
+        XCTAssertTrue(PlayerStore.canPrepareQueueSuccessor(
+            delivery: .progressive,
+            hasCompleteCachedMedia: false,
+            allowsSourceOnlyProgressive: true
+        ))
+        XCTAssertTrue(PlayerStore.canPrepareQueueSuccessor(
+            delivery: .hls,
+            hasCompleteCachedMedia: false,
+            allowsSourceOnlyProgressive: false
+        ))
+    }
+
+    func testProgressiveLoaderResolvesAllToEndAndBoundedRequests() {
+        XCTAssertEqual(
+            ProgressiveMediaResourceLoader.resolvedRequestEnd(
+                requestedOffset: 128,
+                requestedLength: 2,
+                requestsAllDataToEndOfResource: true,
+                contentLength: 1_000_000
+            ),
+            1_000_000
+        )
+        XCTAssertEqual(
+            ProgressiveMediaResourceLoader.resolvedRequestEnd(
+                requestedOffset: 128,
+                requestedLength: 512,
+                requestsAllDataToEndOfResource: false,
+                contentLength: 1_000_000
+            ),
+            640
+        )
+        XCTAssertEqual(
+            ProgressiveMediaResourceLoader.resolvedRequestEnd(
+                requestedOffset: Int64.max - 10,
+                requestedLength: 100,
+                requestsAllDataToEndOfResource: false,
+                contentLength: Int64.max
+            ),
+            Int64.max
+        )
+        XCTAssertNil(ProgressiveMediaResourceLoader.resolvedRequestEnd(
+            requestedOffset: -1,
+            requestedLength: 100,
+            requestsAllDataToEndOfResource: false,
+            contentLength: 1_000_000
+        ))
+    }
+
+    func testEntireLengthIsOnDemandOnlyForACompleteCache() {
+        XCTAssertFalse(ProgressiveMediaResourceLoader.hasCompleteCachedResource(
+            cachedByteCount: 250_000,
+            contentLength: 1_000_000
+        ))
+        XCTAssertTrue(ProgressiveMediaResourceLoader.hasCompleteCachedResource(
+            cachedByteCount: 1_000_000,
+            contentLength: 1_000_000
+        ))
+        XCTAssertTrue(ProgressiveMediaResourceLoader.hasCompleteCachedResource(
+            cachedByteCount: 1_000_001,
+            contentLength: 1_000_000
+        ))
+        XCTAssertFalse(ProgressiveMediaResourceLoader.hasCompleteCachedResource(
+            cachedByteCount: 0,
+            contentLength: 0
+        ))
+    }
+
+    @MainActor
+    func testProgressivePlaybackDoesNotWaitForAutomaticDurationLoading() {
+        XCTAssertEqual(
+            PlayerStore.automaticallyLoadedAssetKeys(for: .progressive),
+            []
+        )
+        XCTAssertNil(PlayerStore.automaticallyLoadedAssetKeys(for: .hls))
+    }
+
+    @MainActor
+    func testDirectLocalPlaybackRequiresAnExactCompleteProgressiveFile() {
+        XCTAssertTrue(PlayerStore.shouldUseLocalCachedMediaFile(
+            delivery: .progressive,
+            cachedFileByteCount: 1_000_000,
+            contentLength: 1_000_000,
+            fileExists: true
+        ))
+        XCTAssertFalse(PlayerStore.shouldUseLocalCachedMediaFile(
+            delivery: .progressive,
+            cachedFileByteCount: 999_999,
+            contentLength: 1_000_000,
+            fileExists: true
+        ))
+        XCTAssertFalse(PlayerStore.shouldUseLocalCachedMediaFile(
+            delivery: .progressive,
+            cachedFileByteCount: 1_000_001,
+            contentLength: 1_000_000,
+            fileExists: true
+        ))
+        XCTAssertFalse(PlayerStore.shouldUseLocalCachedMediaFile(
+            delivery: .hls,
+            cachedFileByteCount: 1_000_000,
+            contentLength: 1_000_000,
+            fileExists: true
+        ))
+        XCTAssertFalse(PlayerStore.shouldUseLocalCachedMediaFile(
+            delivery: .progressive,
+            cachedFileByteCount: 1_000_000,
+            contentLength: 1_000_000,
+            fileExists: false
+        ))
+    }
+
+    func testCachedPlaybackFileLeaseSurvivesCacheEviction() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "PlaybackPrefixCacheTests-\(UUID().uuidString)",
+                isDirectory: true
+            )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = PlaybackPrefixCache(directory: directory)
+        let sourceURL = try XCTUnwrap(URL(string: "https://example.com/audio"))
+        let data = Data(repeating: 0x5A, count: 1_024)
+
+        try await cache.store(
+            data,
+            for: "track",
+            sourceURL: sourceURL,
+            fileExtension: "m4a"
+        )
+        var resource = await cache.resource(
+            for: "track",
+            sourceURL: sourceURL
+        )
+        XCTAssertNotNil(resource)
+        let fileURL = try XCTUnwrap(resource?.file.url)
+        weak var weakFile: PlaybackCachedMediaFile?
+        weakFile = resource?.file
+
+        XCTAssertEqual(resource?.data, data)
+        XCTAssertEqual(fileURL.pathExtension, "m4a")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        await cache.remove("track")
+        XCTAssertNotNil(weakFile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        resource = nil
+        XCTAssertNil(weakFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     @MainActor

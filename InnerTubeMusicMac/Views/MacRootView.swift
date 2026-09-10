@@ -13,7 +13,7 @@ enum MacDestination: String, CaseIterable, Identifiable {
         switch self {
         case .home: "Home"
         case .discover: "Discover"
-        case .library: "Library"
+        case .library: "Liked Songs"
         case .nowPlaying: "Now Playing"
         case .settings: "Settings"
         }
@@ -33,68 +33,81 @@ enum MacDestination: String, CaseIterable, Identifiable {
 struct MacRootView: View {
     @EnvironmentObject private var player: PlayerStore
     @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var lyrics: LyricsStore
     @EnvironmentObject private var progress: PlaybackProgressState
+    @EnvironmentObject private var playbackHandoff: PlaybackHandoffCoordinator
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var remoteLyrics = LyricsStore(
+        choiceStorageKey: "com.eli.innertubemusic.remoteLyricsChoices.v1"
+    )
     @State private var selection: MacDestination = .home
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isInspectorPresented = false
     @State private var presentationID = UUID()
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 184, ideal: 214, max: 260)
         } detail: {
-            NavigationStack {
-                destinationView
-            }
-            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.innerTubeBackground)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if player.currentTrack != nil {
-                    MacPlayerBar(
-                        selection: $selection,
-                        isInspectorPresented: $isInspectorPresented
-                    )
-                    // Safe-area and inspector content are hosted outside the
-                    // immediate view subtree on macOS. Pass the dependencies
-                    // into those presentation boundaries explicitly.
-                    .environmentObject(player)
-                    .environmentObject(library)
-                    .environmentObject(progress)
+            VStack(spacing: 0) {
+                NavigationStack {
+                    destinationView
                 }
-            }
-
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if player.currentTrack != nil {
-                        Button {
-                            selection = .nowPlaying
-                        } label: {
-                            Label("Now Playing", systemImage: "waveform")
-                        }
-
-                        Button {
-                            isInspectorPresented.toggle()
-                        } label: {
-                            Label(
-                                isInspectorPresented ? "Hide Queue and Lyrics" : "Show Queue and Lyrics",
-                                systemImage: "sidebar.trailing"
-                            )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.innerTubeBackground)
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if presentedTrack != nil {
+                            Button {
+                                selection = .nowPlaying
+                            } label: {
+                                Label("Now Playing", systemImage: "waveform")
+                            }
                         }
                     }
                 }
+                .toolbar(removing: .sidebarToggle)
+
+                if presentedTrack != nil, selection != .nowPlaying {
+                    MacPlayerBar(
+                        selection: $selection,
+                        isInspectorPresented: $isInspectorPresented,
+                        remoteSummary: presentedRemoteSummary
+                    )
+                        .environmentObject(player)
+                        .environmentObject(library)
+                        .environmentObject(
+                            presentedRemoteSummary == nil
+                                ? progress
+                                : playbackHandoff.remoteProgress
+                        )
+                        .environmentObject(playbackHandoff)
+                }
+            }
+            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.innerTubeBackground)
+            .overlay(alignment: .trailing) {
+                if presentedRemoteSummary == nil,
+                   !isInspectorPresented,
+                   player.nonAutomixQueueTrackCount > 0 {
+                    MacQueueEdgeButton(
+                        count: player.nonAutomixQueueTrackCount,
+                        action: { setInspectorPresented(true) }
+                    )
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .zIndex(2)
+                }
+            }
+            .inspector(isPresented: $isInspectorPresented) {
+                MacPlaybackInspector(onClose: { setInspectorPresented(false) })
+                    .environmentObject(player)
+                    .environmentObject(progress)
+                    .inspectorColumnWidth(min: 280, ideal: 330, max: 420)
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .inspector(isPresented: $isInspectorPresented) {
-            MacPlaybackInspector()
-                .environmentObject(player)
-                .environmentObject(lyrics)
-                .environmentObject(progress)
-                .inspectorColumnWidth(min: 280, ideal: 330, max: 420)
-        }
+        .toolbar(removing: .sidebarToggle)
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .tint(.innerTubeAccent)
         .alert("Playback Error", isPresented: Binding(
             get: { player.errorMessage != nil },
@@ -103,6 +116,14 @@ struct MacRootView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(player.errorMessage ?? "Unable to play this song.")
+        }
+        .alert("Playback Handoff", isPresented: Binding(
+            get: { playbackHandoff.transferError != nil },
+            set: { if !$0 { playbackHandoff.clearTransferError() } }
+        )) {
+            Button("OK", role: .cancel) { playbackHandoff.clearTransferError() }
+        } message: {
+            Text(playbackHandoff.transferError ?? "Unable to move playback.")
         }
         .onAppear {
             updatePresentationState(for: scenePhase)
@@ -117,11 +138,26 @@ struct MacRootView: View {
         .onChange(of: selection) { _, _ in
             updateProgressVisibility()
         }
-        .onChange(of: isInspectorPresented) { _, _ in
-            updateProgressVisibility()
-        }
         .onChange(of: player.currentTrack?.id) { _, _ in
             updateProgressVisibility()
+        }
+        .userActivity(
+            PlaybackHandoffActivityKeys.activityType,
+            isActive: playbackHandoff.shouldAdvertise
+        ) { activity in
+            playbackHandoff.configure(activity)
+        }
+        .onContinueUserActivity(
+            PlaybackHandoffActivityKeys.activityType
+        ) { activity in
+            playbackHandoff.continueUserActivity(activity)
+        }
+        .task {
+            await playbackHandoff.refresh()
+        }
+        .task(id: remoteLyricsLookupTrack) {
+            guard let remoteLyricsLookupTrack else { return }
+            await loadRemoteLyrics(remoteLyricsLookupTrack)
         }
     }
 
@@ -134,9 +170,6 @@ struct MacRootView: View {
 
             Section("Your Music") {
                 sidebarRow(.library)
-                if player.currentTrack != nil {
-                    sidebarRow(.nowPlaying)
-                }
             }
 
             Section {
@@ -146,7 +179,32 @@ struct MacRootView: View {
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(Color.innerTubeSidebar)
-        .navigationTitle("InnerTube Music")
+    }
+
+    private var remoteLyricsLookupTrack: Track? {
+        presentedRemoteSummary?.track?.lyricsLookupTrack
+    }
+
+    private var presentedRemoteSummary: RemotePlaybackSummary? {
+        guard playbackHandoff.shouldPresentRemotePlayback else { return nil }
+        return playbackHandoff.remoteSummary
+    }
+
+    private var presentedTrack: Track? {
+        presentedRemoteSummary?.track?.lyricsLookupTrack ?? player.currentTrack
+    }
+
+    private func loadRemoteLyrics(_ track: Track) async {
+        await remoteLyrics.load(track)
+        guard case .failed = remoteLyrics.phase else { return }
+
+        do {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+            return
+        }
+        guard remoteLyricsLookupTrack == track else { return }
+        await remoteLyrics.load(track, force: true)
     }
 
     private func sidebarRow(_ destination: MacDestination) -> some View {
@@ -166,7 +224,13 @@ struct MacRootView: View {
         case .library:
             MacLibraryView()
         case .nowPlaying:
-            MacNowPlayingView()
+            if let presentedRemoteSummary {
+                MacNowPlayingView(remoteSummary: presentedRemoteSummary)
+                    .environmentObject(remoteLyrics)
+                    .environmentObject(playbackHandoff.remoteProgress)
+            } else {
+                MacNowPlayingView(remoteSummary: nil)
+            }
         case .settings:
             MacSettingsView()
         }
@@ -182,5 +246,49 @@ struct MacRootView: View {
             player.currentTrack != nil,
             for: presentationID
         )
+    }
+
+    private func setInspectorPresented(_ isPresented: Bool) {
+        guard isInspectorPresented != isPresented else { return }
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+            isInspectorPresented = isPresented
+        }
+    }
+}
+
+private struct MacQueueEdgeButton: View {
+    let count: Int
+    let action: () -> Void
+
+    private var edgeShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 18,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                    .font(.body.weight(.semibold))
+                Text("\(count)")
+                    .font(.caption2.bold().monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .frame(width: 46, height: 68)
+            .background(.ultraThinMaterial, ignoresSafeAreaEdges: [])
+            .background(Color.innerTubeAccent.opacity(0.24), in: edgeShape)
+            .clipShape(edgeShape)
+            .overlay {
+                edgeShape.stroke(.white.opacity(0.12), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.3), radius: 12, x: -4, y: 4)
+        }
+        .buttonStyle(.plain)
+        .help("Show Queue")
+        .accessibilityLabel("Open queue")
+        .accessibilityValue("\(count) \(count == 1 ? "song" : "songs")")
     }
 }

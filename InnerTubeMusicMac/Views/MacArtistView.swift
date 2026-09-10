@@ -1,6 +1,13 @@
 import SwiftUI
 
 struct MacArtistView: View {
+    private enum SongCollection: String, CaseIterable, Identifiable {
+        case popular = "Popular"
+        case allSongs = "All Songs"
+
+        var id: Self { self }
+    }
+
     @EnvironmentObject private var youtube: YouTubeService
     @EnvironmentObject private var player: PlayerStore
 
@@ -10,6 +17,7 @@ struct MacArtistView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var reloadID = UUID()
+    @State private var selectedSongCollection: SongCollection = .popular
 
     var body: some View {
         ScrollView {
@@ -21,7 +29,8 @@ struct MacArtistView: View {
                 } else if let errorMessage, detail == nil {
                     errorView(errorMessage)
                 } else if let detail {
-                    popularSongs(detail.popularSongs)
+                    songCollectionPicker
+                    songList(displayedSongs(from: detail), title: displayedSongListTitle)
                     releases(detail.releaseGroups)
 
                     if !detail.description.isEmpty {
@@ -60,6 +69,10 @@ struct MacArtistView: View {
 
     private var popularTracks: [Track] {
         detail?.popularSongs ?? []
+    }
+
+    private var displayedSongListTitle: String {
+        selectedSongCollection == .popular ? "Popular Songs" : "All Songs"
     }
 
     private var hero: some View {
@@ -176,17 +189,38 @@ struct MacArtistView: View {
     }
 
     @ViewBuilder
-    private func popularSongs(_ songs: [Track]) -> some View {
+    private var songCollectionPicker: some View {
+        Picker("Artist songs", selection: $selectedSongCollection) {
+            ForEach(SongCollection.allCases) { collection in
+                Text(collection.rawValue).tag(collection)
+            }
+        }
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 420)
+        .accessibilityLabel("Artist song collection")
+    }
+
+    private func displayedSongs(from detail: ArtistDetail) -> [Track] {
+        switch selectedSongCollection {
+        case .popular:
+            detail.popularSongs
+        case .allSongs:
+            detail.allSongs
+        }
+    }
+
+    @ViewBuilder
+    private func songList(_ songs: [Track], title: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 MacSectionHeading(
-                    title: "Popular Songs",
+                    title: title,
                     subtitle: songs.isEmpty ? nil : "Double-click a song to play it"
                 )
 
                 if !songs.isEmpty {
                     Button {
-                        playPopular(shuffled: true)
+                        play(songs, shuffled: true)
                     } label: {
                         Label("Shuffle", systemImage: "shuffle")
                     }
@@ -194,7 +228,7 @@ struct MacArtistView: View {
                     .tint(.innerTubeAccent)
 
                     Button {
-                        playPopular(shuffled: false)
+                        play(songs, shuffled: false)
                     } label: {
                         Label("Play All", systemImage: "play.fill")
                     }
@@ -206,7 +240,7 @@ struct MacArtistView: View {
             if songs.isEmpty {
                 MacPanel {
                     ContentUnavailableView(
-                        "No Popular Songs",
+                        title == "All Songs" ? "No Songs" : "No Popular Songs",
                         systemImage: "music.note.list",
                         description: Text("YouTube Music did not return songs for this artist.")
                     )
@@ -319,7 +353,11 @@ struct MacArtistView: View {
     }
 
     private func playPopular(shuffled: Bool) {
-        let songs = shuffled ? popularTracks.shuffled() : popularTracks
+        play(popularTracks, shuffled: shuffled)
+    }
+
+    private func play(_ source: [Track], shuffled: Bool) {
+        let songs = shuffled ? source.shuffled() : source
         guard let first = songs.first else { return }
         player.play(first, in: songs)
     }

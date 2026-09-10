@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MacTrackRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: PlayerStore
 
@@ -10,6 +11,8 @@ struct MacTrackRow: View {
     var index: Int?
 
     var body: some View {
+        let isCurrent = player.currentTrack?.id == track.id
+
         HStack(spacing: 12) {
             if let index {
                 Text("\(index + 1)")
@@ -19,13 +22,30 @@ struct MacTrackRow: View {
             }
 
             if showsArtwork {
-                ArtworkView(url: track.artwork, cornerRadius: 7)
-                    .frame(width: 44, height: 44)
+                ZStack {
+                    ArtworkView(url: track.artwork, cornerRadius: 7)
+                        .frame(width: 44, height: 44)
+
+                    if isCurrent {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(.black.opacity(0.42))
+                        Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(.white)
+                            .symbolEffect(
+                                .variableColor.iterative.reversing,
+                                options: .repeating.speed(0.8),
+                                isActive: player.isPlaying && !reduceMotion
+                            )
+                    }
+                }
+                .frame(width: 44, height: 44)
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
-                    .font(.body.weight(.medium))
+                    .font(.body.weight(isCurrent ? .semibold : .medium))
+                    .foregroundStyle(isCurrent ? Color.innerTubeAccent : .primary)
                     .lineLimit(1)
                 Text(track.artist)
                     .font(.caption)
@@ -74,6 +94,17 @@ struct MacTrackRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .background(
+            isCurrent ? Color.innerTubeAccent.opacity(0.12) : .clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    isCurrent ? Color.innerTubeAccent.opacity(0.3) : .clear,
+                    lineWidth: 1
+                )
+        }
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             player.play(track, in: context)
@@ -87,9 +118,13 @@ struct MacTrackRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(track.macAccessibilityDescription)
+        .accessibilityValue(
+            isCurrent ? (player.isPlaying ? "Now playing" : "Paused") : ""
+        )
         .accessibilityAction(named: "Play") {
             player.play(track, in: context)
         }
+        .animation(.easeInOut(duration: 0.2), value: isCurrent)
     }
 }
 
@@ -147,7 +182,7 @@ struct MacTrackCard: View {
             track,
             in: context,
             preferenceContext: preferenceContext,
-            intentionalTrackID: preferenceContext == .homeGenerated ? track.id : nil
+            intentionalTrackID: track.id
         )
     }
 }

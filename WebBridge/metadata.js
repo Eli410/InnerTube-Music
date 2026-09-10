@@ -414,6 +414,25 @@ export function lifetimeViewCount(item) {
   return null;
 }
 
+function sortedByPopularity(values, popularityValue) {
+  return Array.from(values || [])
+    .map((value, sourceIndex) => ({
+      value,
+      sourceIndex,
+      popularity: popularityValue(value)
+    }))
+    .sort((left, right) => {
+      const leftHasPopularity = Number.isFinite(left.popularity) && left.popularity >= 0;
+      const rightHasPopularity = Number.isFinite(right.popularity) && right.popularity >= 0;
+      if (leftHasPopularity !== rightHasPopularity) return leftHasPopularity ? -1 : 1;
+      if (leftHasPopularity && left.popularity !== right.popularity) {
+        return right.popularity - left.popularity;
+      }
+      return left.sourceIndex - right.sourceIndex;
+    })
+    .map(candidate => candidate.value);
+}
+
 export function rankArtistTracksByViews(items) {
   const seen = new Set();
   const rankedTracks = [];
@@ -440,6 +459,48 @@ export function rankArtistTracksByViews(items) {
   });
 
   return rankedTracks.map(candidate => candidate.track);
+}
+
+// Search ordering is part of YouTube Music's relevance signal. Keep it intact
+// when normalizing and de-duplicating rows so callers (including Siri) play the
+// same first result that the service returned.
+export function searchTracksInSourceOrder(items) {
+  const seen = new Set();
+  const tracks = [];
+
+  for (const item of Array.from(items || [])) {
+    const track = trackMetadata(item || {});
+    if (!track.id || !track.title || seen.has(track.id)) continue;
+    seen.add(track.id);
+    tracks.push(track);
+  }
+
+  return tracks;
+}
+
+// YouTube Music's unfiltered search mixes top songs and videos with artists,
+// releases, and playlists. Pull only playable music rows in service order so
+// callers can supplement the full Songs shelf with a small, bounded set.
+export function topSearchTrackItems(page, limit = 8) {
+  const maximumCount = Math.max(0, Number.isFinite(limit) ? Math.floor(limit) : 8);
+  if (!maximumCount) return [];
+
+  const results = [];
+  for (const section of Array.from(page?.contents || [])) {
+    const items = section?.item_type
+      ? [section]
+      : Array.from(section?.contents || []);
+    for (const item of items) {
+      if (item?.item_type !== 'song' && item?.item_type !== 'video') continue;
+      const track = trackMetadata(item);
+      if (!track.id || !track.title || !track.artist || track.artist === 'Unknown Artist') {
+        continue;
+      }
+      results.push(item);
+      if (results.length === maximumCount) return results;
+    }
+  }
+  return results;
 }
 
 function browseID(item) {
@@ -538,15 +599,16 @@ export function playlistCreatorNames(page, fallback = {}) {
 
 export function playlistSummaries(items) {
   const seen = new Set();
-  const playlists = [];
+  const candidates = [];
 
   for (const item of Array.from(items || [])) {
     const playlist = playlistMetadata(item || {});
     if (!playlist.id || !playlist.title || seen.has(playlist.id)) continue;
     seen.add(playlist.id);
-    playlists.push(playlist);
+    candidates.push({ playlist, popularity: lifetimeViewCount(item) });
   }
-  return playlists;
+  return sortedByPopularity(candidates, candidate => candidate.popularity)
+    .map(candidate => candidate.playlist);
 }
 
 const artistQueryFillers = new Set([
@@ -767,6 +829,7 @@ export function artistPageMetadata(
   const sections = Array.from(page?.sections || []);
   const popularSongItems = [];
   const releaseGroups = [];
+  const releaseItemPopularity = new Map();
   const relatedItems = [];
 
   for (const section of sections) {
@@ -779,7 +842,14 @@ export function artistPageMetadata(
 
     const seenReleases = new Set();
     const releases = items
-      .map(releaseMetadata)
+      .map(item => {
+        const release = releaseMetadata(item);
+        const popularity = lifetimeViewCount(item);
+        if (release.id && popularity !== null) {
+          releaseItemPopularity.set(release.id, popularity);
+        }
+        return release;
+      })
       .filter(release => {
         if (!release.id.startsWith('MPR') || !release.title || seenReleases.has(release.id)) {
           return false;
@@ -799,12 +869,36 @@ export function artistPageMetadata(
   const popularSongSource = Array.from(expandedPopularSongItems || []).length
     ? expandedPopularSongItems
     : popularSongItems;
+  const rankedPopularSongs = rankArtistTracksByViews(popularSongSource);
+  const releaseTrackPopularity = new Map();
+  const seenPopularityTrackIDs = new Set();
+
+  for (const item of Array.from(popularSongSource || [])) {
+    const track = trackMetadata(item || {});
+    if (!track.id || seenPopularityTrackIDs.has(track.id)) continue;
+    seenPopularityTrackIDs.add(track.id);
+    if (!track.albumID || !Number.isFinite(track.viewCount) || track.viewCount < 0) continue;
+    releaseTrackPopularity.set(
+      track.albumID,
+      (releaseTrackPopularity.get(track.albumID) || 0) + track.viewCount
+    );
+  }
+
+  const rankedReleaseGroups = releaseGroups.map(group => ({
+    ...group,
+    releases: sortedByPopularity(
+      group.releases,
+      release => releaseTrackPopularity.get(release.id) ??
+        releaseItemPopularity.get(release.id)
+    )
+  }));
 
   return {
     ...artistPageSummary(page, artistID, '', '', fallbackSubtitle),
     description: /^(?:\.{3,}|…+)$/.test(description) ? '' : description,
-    popularSongs: rankArtistTracksByViews(popularSongSource).slice(0, 10),
-    releaseGroups,
+    popularSongs: rankedPopularSongs.slice(0, 10),
+    allSongs: rankedPopularSongs,
+    releaseGroups: rankedReleaseGroups,
     relatedArtists: artistSummaries(relatedItems, [artistID]).slice(0, 12)
   };
 }

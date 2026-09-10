@@ -5,12 +5,14 @@ import WebKit
 enum YouTubeServiceError: LocalizedError {
     case bridgeUnavailable
     case invalidResponse
+    case videoUnavailable(String)
     case message(String)
 
     var errorDescription: String? {
         switch self {
         case .bridgeUnavailable: "The on-device YouTube service did not start."
         case .invalidResponse: "YouTube returned an unexpected response."
+        case .videoUnavailable(let message): message
         case .message(let message): message
         }
     }
@@ -236,10 +238,64 @@ final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func streams(for videoID: String, forceRefresh: Bool = false) async throws -> StreamResolution {
-        let value = try await invoke("streams", payload: [
+        try await streams(payload: [
             "videoId": videoID,
             "forceRefresh": forceRefresh
         ])
+    }
+
+    func streams(
+        for track: Track,
+        forceRefresh: Bool = false,
+        excludingPlaybackVideoIDs: Set<String> = []
+    ) async throws -> StreamResolution {
+        var fallback: [String: Any] = [
+            "id": track.id,
+            "title": track.title,
+            "artist": track.artist,
+            "duration": track.duration
+        ]
+        if let artistIDs = track.artistIDs, !artistIDs.isEmpty {
+            fallback["artistIDs"] = artistIDs
+        }
+        if let artistCredits = track.artistCredits, !artistCredits.isEmpty {
+            fallback["artistCredits"] = artistCredits.map { credit in
+                var value: [String: Any] = ["name": credit.name]
+                if let id = credit.id { value["id"] = id }
+                return value
+            }
+        }
+        if let albumID = track.albumID { fallback["albumID"] = albumID }
+        if let albumName = track.albumName { fallback["albumName"] = albumName }
+        if !excludingPlaybackVideoIDs.isEmpty {
+            fallback["excludedVideoIDs"] = excludingPlaybackVideoIDs.sorted()
+        }
+
+        return try await streams(payload: [
+            "videoId": track.id,
+            "forceRefresh": forceRefresh,
+            "fallback": fallback
+        ])
+    }
+
+    func confirmPlaybackAlias(
+        originalVideoID: String,
+        resolvedVideoID: String
+    ) async throws {
+        guard !originalVideoID.isEmpty,
+              !resolvedVideoID.isEmpty,
+              originalVideoID != resolvedVideoID else { return }
+        _ = try await invoke(
+            "confirmPlaybackAlias",
+            payload: [
+                "videoId": originalVideoID,
+                "resolvedVideoId": resolvedVideoID
+            ]
+        )
+    }
+
+    private func streams(payload: [String: Any]) async throws -> StreamResolution {
+        let value = try await invoke("streams", payload: payload)
         let data = try JSONSerialization.data(withJSONObject: value)
         if let resolution = try? JSONDecoder().decode(StreamResolution.self, from: data) {
             return resolution
@@ -247,7 +303,7 @@ final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
         // Accept the previous array-only bridge response while developers move
         // between an older installed build and the newly bundled bridge.
         let streams = try JSONDecoder().decode([AudioStream].self, from: data)
-        return StreamResolution(streams: streams, diagnostics: nil)
+        return StreamResolution(streams: streams, diagnostics: nil, resolvedVideoID: nil)
     }
 
     func prepareForPlayback() async {
@@ -440,7 +496,11 @@ final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
         guard let id = message["id"] as? String, callbacks[id] != nil else { return }
         if let error = message["error"] as? String {
             AppErrorReporter.record(message: error, source: "YouTube Bridge")
-            finishCallback(id, with: .failure(YouTubeServiceError.message(error)))
+            let serviceError: YouTubeServiceError = message["errorCode"] as? String
+                == "video_unavailable"
+                ? .videoUnavailable(error)
+                : .message(error)
+            finishCallback(id, with: .failure(serviceError))
         } else if let value = message["value"] {
             finishCallback(id, with: .success(value))
         } else {

@@ -1,16 +1,18 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct QueueView: View {
+    private struct QueueRowID: Hashable {
+        let track: Track
+        let occurrence: Int
+    }
+
     private struct QueueRowItem: Identifiable {
+        let id: QueueRowID
         let index: Int
         let track: Track
-
-        var id: String { track.id }
     }
 
     @EnvironmentObject private var player: PlayerStore
-    @State private var draggingTrackID: String?
     var onClose: (() -> Void)?
 
     init(onClose: (() -> Void)? = nil) {
@@ -101,12 +103,22 @@ struct QueueView: View {
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
 
-            ForEach(standardQueueRows) { row in
-                reorderableQueueRow(row.track, at: row.index)
+            if let currentQueueRow {
+                queueRow(currentQueueRow.track, at: currentQueueRow.index)
                     .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
             }
+
+            ForEach(upcomingStandardQueueRows) { row in
+                queueRow(row.track, at: row.index)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .moveDisabled(!player.canReorderDisplayedQueueTrack(at: row.index))
+                    .accessibilityHint("Touch and hold, then drag to reorder this song")
+            }
+            .onMove(perform: moveUpcomingQueueRows)
 
             if !automixQueueRows.isEmpty {
                 Section {
@@ -127,7 +139,7 @@ struct QueueView: View {
     }
 
     private func queueRow(_ track: Track, at index: Int) -> some View {
-        let isCurrent = track.id == player.currentTrack?.id
+        let isCurrent = index == currentDisplayedQueueIndex
 
         return HStack(spacing: 6) {
             Button {
@@ -159,10 +171,12 @@ struct QueueView: View {
 
                     Spacer(minLength: 8)
 
-                    Image(systemName: isCurrent && player.isPlaying ? "speaker.wave.2.fill" : "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isCurrent ? Color.innerTubeAccent : .white)
-                        .frame(width: 36, height: 44)
+                    if isCurrent && player.isPlaying {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.innerTubeAccent)
+                            .frame(width: 36, height: 44)
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -194,52 +208,33 @@ struct QueueView: View {
         }
     }
 
-    @ViewBuilder
-    private func reorderableQueueRow(_ track: Track, at index: Int) -> some View {
-        if player.canReorderDisplayedQueueTrack(at: index) {
-            queueRow(track, at: index)
-                .onDrag {
-                    draggingTrackID = track.id
-                    AppHaptics.dragStarted()
-                    return NSItemProvider(object: track.id as NSString)
-                }
-                .onDrop(
-                    of: [UTType.plainText.identifier],
-                    isTargeted: nil
-                ) { _ in
-                    guard let draggingTrackID else { return false }
-                    self.draggingTrackID = nil
-                    let didReorder = player.reorderDisplayedQueueTrack(
-                        draggingTrackID,
-                        over: track.id
-                    )
-                    if didReorder {
-                        AppHaptics.lightImpact()
-                    }
-                    return didReorder
-                }
-                .accessibilityHint("Touch and hold, then drag to reorder this song")
-        } else {
-            queueRow(track, at: index)
-        }
-    }
-
     private var songCountLabel: String {
         let count = player.nonAutomixQueueTrackCount
         return "\(count) \(count == 1 ? "song" : "songs")"
     }
 
     private var queueRows: [QueueRowItem] {
-        player.displayedQueueTracks.enumerated().map {
-            QueueRowItem(index: $0.offset, track: $0.element)
+        var occurrenceCounts: [Track: Int] = [:]
+        return player.displayedQueueTracks.enumerated().map { index, track in
+            let occurrence = occurrenceCounts[track, default: 0]
+            occurrenceCounts[track] = occurrence + 1
+            return QueueRowItem(
+                id: QueueRowID(track: track, occurrence: occurrence),
+                index: index,
+                track: track
+            )
         }
     }
 
+    private var currentDisplayedQueueIndex: Int? {
+        guard let currentTrackID = player.currentTrack?.id else { return nil }
+        return player.displayedQueueTracks.firstIndex(where: {
+            $0.id == currentTrackID
+        })
+    }
+
     private var automixStartIndex: Int {
-        guard let currentTrackID = player.currentTrack?.id,
-              let currentIndex = player.displayedQueueTracks.firstIndex(where: {
-                  $0.id == currentTrackID
-              }) else {
+        guard let currentIndex = currentDisplayedQueueIndex else {
             return player.displayedQueueTracks.endIndex
         }
 
@@ -250,6 +245,16 @@ struct QueueView: View {
 
     private var standardQueueRows: [QueueRowItem] {
         queueRows.filter { $0.index < automixStartIndex }
+    }
+
+    private var currentQueueRow: QueueRowItem? {
+        guard let currentIndex = currentDisplayedQueueIndex else { return nil }
+        return standardQueueRows.first(where: { $0.index == currentIndex })
+    }
+
+    private var upcomingStandardQueueRows: [QueueRowItem] {
+        guard let currentIndex = currentQueueRow?.index else { return [] }
+        return standardQueueRows.filter { $0.index > currentIndex }
     }
 
     private var automixQueueRows: [QueueRowItem] {
@@ -274,6 +279,25 @@ struct QueueView: View {
         }
         .padding(.vertical, 6)
         .textCase(nil)
+    }
+
+    private func moveUpcomingQueueRows(from source: IndexSet, to destination: Int) {
+        let rows = upcomingStandardQueueRows
+        guard source.count == 1,
+              let sourceOffset = source.first,
+              rows.indices.contains(sourceOffset),
+              (0...rows.count).contains(destination),
+              let firstDisplayedIndex = rows.first?.index else {
+            return
+        }
+
+        let didReorder = player.reorderDisplayedQueueTrack(
+            from: rows[sourceOffset].index,
+            to: firstDisplayedIndex + destination
+        )
+        if didReorder {
+            AppHaptics.lightImpact()
+        }
     }
 
     private func play(_ track: Track, at index: Int) {

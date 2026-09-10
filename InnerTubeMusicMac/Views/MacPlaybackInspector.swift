@@ -1,36 +1,11 @@
 import SwiftUI
 
 struct MacPlaybackInspector: View {
-    private enum InspectorTab: String, CaseIterable, Identifiable {
-        case queue = "Queue"
-        case lyrics = "Lyrics"
-        var id: Self { self }
-    }
-
-    @EnvironmentObject private var player: PlayerStore
-    @State private var selectedTab: InspectorTab = .queue
+    let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("Playback details", selection: $selectedTab) {
-                ForEach(InspectorTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(14)
-
-            Divider().opacity(0.5)
-
-            switch selectedTab {
-            case .queue:
-                MacQueueView()
-            case .lyrics:
-                MacLyricsView(compact: true)
-            }
-        }
-        .background(Color.innerTubeRaisedBackground)
+        MacQueueView(onClose: onClose)
+            .background(Color.innerTubeRaisedBackground)
     }
 }
 
@@ -42,6 +17,7 @@ struct MacQueueView: View {
     }
 
     @EnvironmentObject private var player: PlayerStore
+    let onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -63,6 +39,12 @@ struct MacQueueView: View {
                     .buttonStyle(.borderless)
                     .help("Shuffle upcoming songs (excludes Automix)")
                 }
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .help("Close Queue")
+                .accessibilityLabel("Close queue")
             }
             .padding(14)
 
@@ -169,7 +151,6 @@ struct MacQueueView: View {
 
     private func queueRow(_ track: Track, at index: Int) -> some View {
         let isCurrent = track.id == player.currentTrack?.id
-        let isAutomix = player.automixTrackIDs.contains(track.id)
         return HStack(spacing: 10) {
             ZStack {
                 ArtworkView(url: track.artwork, cornerRadius: 6)
@@ -181,6 +162,7 @@ struct MacQueueView: View {
                         .font(.caption.weight(.bold))
                 }
             }
+            .frame(width: 40, height: 40)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
@@ -218,55 +200,68 @@ struct MacLyricsView: View {
     @EnvironmentObject private var player: PlayerStore
     @EnvironmentObject private var lyricsStore: LyricsStore
     @EnvironmentObject private var progress: PlaybackProgressState
+    @EnvironmentObject private var settings: AppSettingsStore
     var compact = false
+    var trackOverride: Track?
+    var allowsSeeking = true
 
     var body: some View {
         Group {
-            switch lyricsStore.candidateSearchPhase {
-            case .idle:
-                standardContent
-            case .searching:
-                MacLyricsSearchStatus(
-                    icon: "text.magnifyingglass",
-                    title: "Searching more matches",
-                    detail: "Checking alternate titles, artist credits, albums, and broader keywords.",
-                    showsProgress: true,
-                    secondaryTitle: "Cancel",
-                    secondaryAction: lyricsStore.dismissBroaderSearch
-                )
-            case .results(let candidates):
-                MacLyricsCandidatePicker(
-                    candidates: candidates,
-                    selectedCandidateID: player.currentTrack.flatMap {
-                        lyricsStore.rememberedCandidateID(for: $0)
-                    },
-                    compact: compact,
-                    onSelect: { candidate in
-                        guard let track = player.currentTrack else { return }
-                        lyricsStore.select(candidate, for: track)
-                    },
-                    onCancel: lyricsStore.dismissBroaderSearch
-                )
-            case .empty:
-                MacLyricsSearchStatus(
-                    icon: "quote.bubble",
-                    title: "No other synced lyrics",
-                    detail: "No usable alternate versions were found for this song.",
-                    primaryTitle: "Search Again",
-                    primaryAction: startBroaderSearch,
-                    secondaryTitle: "Back",
-                    secondaryAction: lyricsStore.dismissBroaderSearch
-                )
-            case .failed(let message):
-                MacLyricsSearchStatus(
-                    icon: "wifi.exclamationmark",
-                    title: "Couldn’t search lyrics",
-                    detail: message,
-                    primaryTitle: "Try Again",
-                    primaryAction: startBroaderSearch,
-                    secondaryTitle: "Back",
-                    secondaryAction: lyricsStore.dismissBroaderSearch
-                )
+            if lyricsStore.currentTrackID != presentedTrack?.id {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Finding synced lyrics…")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                switch lyricsStore.candidateSearchPhase {
+                case .idle:
+                    standardContent
+                case .searching:
+                    MacLyricsSearchStatus(
+                        icon: "text.magnifyingglass",
+                        title: "Searching more matches",
+                        detail: "Checking alternate titles, artist credits, albums, and broader keywords.",
+                        showsProgress: true,
+                        secondaryTitle: "Cancel",
+                        secondaryAction: lyricsStore.dismissBroaderSearch
+                    )
+                case .results(let candidates):
+                    MacLyricsCandidatePicker(
+                        candidates: candidates,
+                        selectedCandidateID: presentedTrack.flatMap {
+                            lyricsStore.rememberedCandidateID(for: $0)
+                        },
+                        compact: compact,
+                        elapsed: presentedElapsed,
+                        onSelect: { candidate in
+                            guard let track = presentedTrack else { return }
+                            lyricsStore.select(candidate, for: track)
+                        },
+                        onCancel: lyricsStore.dismissBroaderSearch
+                    )
+                case .empty:
+                    MacLyricsSearchStatus(
+                        icon: "quote.bubble",
+                        title: "No other synced lyrics",
+                        detail: "No usable alternate versions were found for this song.",
+                        primaryTitle: "Search Again",
+                        primaryAction: startBroaderSearch,
+                        secondaryTitle: "Back",
+                        secondaryAction: lyricsStore.dismissBroaderSearch
+                    )
+                case .failed(let message):
+                    MacLyricsSearchStatus(
+                        icon: "wifi.exclamationmark",
+                        title: "Couldn’t search lyrics",
+                        detail: message,
+                        primaryTitle: "Try Again",
+                        primaryAction: startBroaderSearch,
+                        secondaryTitle: "Back",
+                        secondaryAction: lyricsStore.dismissBroaderSearch
+                    )
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -309,6 +304,27 @@ struct MacLyricsView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(Color.innerTubeAccent)
                     Spacer(minLength: 8)
+                    if lyrics.containsChineseText {
+                        Picker(
+                            "Chinese lyrics script",
+                            selection: chineseScriptBinding(for: lyrics)
+                        ) {
+                            ForEach(ChineseLyricsScript.allCases) { script in
+                                Text(script.shortLabel)
+                                    .tag(script)
+                                    .accessibilityLabel(script.accessibilityLabel)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 132)
+                        .help("Choose Simplified or Traditional Chinese lyrics")
+                        .onAppear {
+                            if settings.preferredChineseLyricsScript == nil {
+                                settings.preferredChineseLyricsScript = lyrics.inferredChineseScript
+                            }
+                        }
+                    }
                     Button("Change Lyrics", systemImage: "text.magnifyingglass") {
                         startBroaderSearch()
                     }
@@ -320,14 +336,39 @@ struct MacLyricsView: View {
 
                 Divider().opacity(0.5)
 
-                MacSyncedLyricsContent(lyrics: lyrics, compact: compact)
-                    .id(player.currentTrack?.id)
+                MacSyncedLyricsContent(
+                    lyrics: lyrics,
+                    compact: compact,
+                    chineseScript: chineseScript(for: lyrics),
+                    elapsed: presentedElapsed,
+                    onSeek: allowsSeeking ? { player.seek(to: $0) } : nil
+                )
+                    .id(presentedTrack?.id)
             }
         }
     }
 
+    private var presentedTrack: Track? {
+        trackOverride ?? player.currentTrack
+    }
+
+    private var presentedElapsed: Double {
+        progress.elapsed
+    }
+
+    private func chineseScript(for lyrics: SyncedLyrics) -> ChineseLyricsScript {
+        settings.preferredChineseLyricsScript ?? lyrics.inferredChineseScript
+    }
+
+    private func chineseScriptBinding(for lyrics: SyncedLyrics) -> Binding<ChineseLyricsScript> {
+        Binding(
+            get: { chineseScript(for: lyrics) },
+            set: { settings.preferredChineseLyricsScript = $0 }
+        )
+    }
+
     private func startBroaderSearch() {
-        guard let track = player.currentTrack else { return }
+        guard let track = presentedTrack else { return }
         Task { await lyricsStore.searchBroader(track) }
     }
 }
@@ -380,6 +421,7 @@ private struct MacLyricsCandidatePicker: View {
     let candidates: [LyricsSearchCandidate]
     let selectedCandidateID: Int?
     let compact: Bool
+    let elapsed: Double
     let onSelect: (LyricsSearchCandidate) -> Void
     let onCancel: () -> Void
 
@@ -409,6 +451,7 @@ private struct MacLyricsCandidatePicker: View {
                             candidate: candidate,
                             isSelected: selectedCandidateID == candidate.id,
                             compact: compact,
+                            elapsed: elapsed,
                             action: { onSelect(candidate) }
                         )
                     }
@@ -421,14 +464,14 @@ private struct MacLyricsCandidatePicker: View {
 }
 
 private struct MacLyricsCandidateRow: View {
-    @EnvironmentObject private var progress: PlaybackProgressState
     let candidate: LyricsSearchCandidate
     let isSelected: Bool
     let compact: Bool
+    let elapsed: Double
     let action: () -> Void
 
     var body: some View {
-        let preview = candidate.lyrics.previewLine(at: progress.elapsed)
+        let preview = candidate.lyrics.previewLine(at: elapsed)
         Button(action: action) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -483,59 +526,35 @@ private struct MacLyricsCandidateRow: View {
 }
 
 private struct MacSyncedLyricsContent: View {
-    @EnvironmentObject private var player: PlayerStore
-    @EnvironmentObject private var progress: PlaybackProgressState
-    @EnvironmentObject private var settings: AppSettingsStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let lyrics: SyncedLyrics
     let compact: Bool
-    private let containsChineseText: Bool
+    let chineseScript: ChineseLyricsScript
+    let elapsed: Double
+    let onSeek: ((Double) -> Void)?
     private let simplifiedLyrics: SyncedLyrics
     private let traditionalLyrics: SyncedLyrics
-    @State private var chineseScript: ChineseLyricsScript
 
-    init(lyrics: SyncedLyrics, compact: Bool) {
+    init(
+        lyrics: SyncedLyrics,
+        compact: Bool,
+        chineseScript: ChineseLyricsScript,
+        elapsed: Double,
+        onSeek: ((Double) -> Void)?
+    ) {
         self.lyrics = lyrics
         self.compact = compact
-        containsChineseText = lyrics.containsChineseText
+        self.chineseScript = chineseScript
+        self.elapsed = elapsed
+        self.onSeek = onSeek
         simplifiedLyrics = lyrics.converted(to: .simplified)
         traditionalLyrics = lyrics.converted(to: .traditional)
-        _chineseScript = State(initialValue: lyrics.inferredChineseScript)
     }
 
     var body: some View {
-        let activeLine = lyrics.activeLineIndex(at: progress.elapsed)
+        let activeLine = lyrics.activeLineIndex(at: elapsed)
         let displayedLyrics = chineseScript == .simplified ? simplifiedLyrics : traditionalLyrics
         return VStack(spacing: 0) {
-            if containsChineseText {
-                HStack {
-                    Spacer(minLength: 0)
-                    Picker("Chinese lyrics script", selection: $chineseScript) {
-                        ForEach(ChineseLyricsScript.allCases) { script in
-                            Text(script.shortLabel)
-                                .tag(script)
-                                .accessibilityLabel(script.accessibilityLabel)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 132)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, compact ? 14 : 22)
-                .padding(.vertical, 10)
-                .onAppear {
-                    if let preferredScript = settings.preferredChineseLyricsScript {
-                        chineseScript = preferredScript
-                    } else {
-                        settings.preferredChineseLyricsScript = chineseScript
-                    }
-                }
-                .onChange(of: chineseScript) { _, newValue in
-                    settings.preferredChineseLyricsScript = newValue
-                }
-
-                Divider().opacity(0.5)
-            }
-
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: compact ? 16 : 22) {
@@ -547,7 +566,7 @@ private struct MacSyncedLyricsContent: View {
                                 .id(index)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    player.seek(to: line.startTime)
+                                    onSeek?(line.startTime)
                                 }
                         }
                     }
@@ -555,7 +574,11 @@ private struct MacSyncedLyricsContent: View {
                 }
                 .onChange(of: activeLine, initial: true) { _, newValue in
                     guard let newValue else { return }
-                    withAnimation(.easeOut(duration: 0.35)) {
+                    guard !reduceMotion else {
+                        proxy.scrollTo(newValue, anchor: .center)
+                        return
+                    }
+                    withAnimation(.smooth(duration: 0.55)) {
                         proxy.scrollTo(newValue, anchor: .center)
                     }
                 }

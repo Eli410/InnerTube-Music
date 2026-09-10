@@ -14,7 +14,6 @@ struct MacLibraryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.innerTubeBackground)
-        .navigationTitle("Library")
         .toolbar {
             if !library.favorites.isEmpty {
                 ToolbarItemGroup(placement: .primaryAction) {

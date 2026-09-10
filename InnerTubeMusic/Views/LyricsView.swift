@@ -4,6 +4,17 @@ struct LyricsView: View {
     @EnvironmentObject private var lyricsStore: LyricsStore
     let track: Track
     let onShowArtwork: () -> Void
+    let onSeek: ((Double) -> Void)?
+
+    init(
+        track: Track,
+        onShowArtwork: @escaping () -> Void,
+        onSeek: ((Double) -> Void)? = nil
+    ) {
+        self.track = track
+        self.onShowArtwork = onShowArtwork
+        self.onSeek = onSeek
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -14,7 +25,7 @@ struct LyricsView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             Button(action: onShowArtwork) {
                 HStack(spacing: 11) {
                     ArtworkView(url: track.artwork, cornerRadius: 9)
@@ -35,13 +46,11 @@ struct LyricsView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
-                .padding(10)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
-                .contentShape(RoundedRectangle(cornerRadius: 16))
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Show cover art for \(track.title)")
+            .accessibilityLabel("Show song details for \(track.title)")
 
             if showsChangeLyricsButton {
                 Button {
@@ -51,17 +60,20 @@ struct LyricsView: View {
                     Image(systemName: "text.magnifyingglass")
                         .font(.body.weight(.semibold))
                         .frame(width: 48, height: 48)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Find different lyrics")
                 .accessibilityHint("Searches for other synced lyrics versions")
             }
         }
+        .padding(10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
     }
 
     private var showsChangeLyricsButton: Bool {
+        guard lyricsStore.currentTrackID == track.id else { return false }
         guard case .idle = lyricsStore.candidateSearchPhase else { return false }
         if case .available = lyricsStore.phase { return true }
         return false
@@ -69,49 +81,58 @@ struct LyricsView: View {
 
     @ViewBuilder
     private var content: some View {
-        switch lyricsStore.candidateSearchPhase {
-        case .idle:
-            standardContent
-        case .searching:
-            candidateStatus(
-                icon: "text.magnifyingglass",
-                title: "Searching more matches",
-                detail: "Checking alternate titles, artist credits, albums, and broader keywords.",
-                showsProgress: true,
-                secondaryTitle: "Cancel",
-                secondaryAction: lyricsStore.dismissBroaderSearch
-            )
-        case .results(let candidates):
-            LyricsCandidatePicker(
-                candidates: candidates,
-                selectedCandidateID: lyricsStore.rememberedCandidateID(for: track),
-                onSelect: { candidate in
-                    AppHaptics.selection()
-                    lyricsStore.select(candidate, for: track)
-                    AppHaptics.success()
-                },
-                onCancel: lyricsStore.dismissBroaderSearch
-            )
-        case .empty:
-            candidateStatus(
+        if lyricsStore.currentTrackID != track.id {
+            lyricsMessage(
                 icon: "quote.bubble",
-                title: "No other synced lyrics",
-                detail: "No usable alternate versions were found for this song.",
-                primaryTitle: "Search Again",
-                primaryAction: startBroaderSearch,
-                secondaryTitle: "Back",
-                secondaryAction: lyricsStore.dismissBroaderSearch
+                title: "Finding lyrics",
+                detail: "Checking for lyrics…",
+                showsProgress: true
             )
-        case .failed(let message):
-            candidateStatus(
-                icon: "wifi.exclamationmark",
-                title: "Couldn’t search lyrics",
-                detail: message,
-                primaryTitle: "Try Again",
-                primaryAction: startBroaderSearch,
-                secondaryTitle: "Back",
-                secondaryAction: lyricsStore.dismissBroaderSearch
-            )
+        } else {
+            switch lyricsStore.candidateSearchPhase {
+            case .idle:
+                standardContent
+            case .searching:
+                candidateStatus(
+                    icon: "text.magnifyingglass",
+                    title: "Searching more matches",
+                    detail: "Checking alternate titles, artist credits, albums, and broader keywords.",
+                    showsProgress: true,
+                    secondaryTitle: "Cancel",
+                    secondaryAction: lyricsStore.dismissBroaderSearch
+                )
+            case .results(let candidates):
+                LyricsCandidatePicker(
+                    candidates: candidates,
+                    selectedCandidateID: lyricsStore.rememberedCandidateID(for: track),
+                    onSelect: { candidate in
+                        AppHaptics.selection()
+                        lyricsStore.select(candidate, for: track)
+                        AppHaptics.success()
+                    },
+                    onCancel: lyricsStore.dismissBroaderSearch
+                )
+            case .empty:
+                candidateStatus(
+                    icon: "quote.bubble",
+                    title: "No other synced lyrics",
+                    detail: "No usable alternate versions were found for this song.",
+                    primaryTitle: "Search Again",
+                    primaryAction: startBroaderSearch,
+                    secondaryTitle: "Back",
+                    secondaryAction: lyricsStore.dismissBroaderSearch
+                )
+            case .failed(let message):
+                candidateStatus(
+                    icon: "wifi.exclamationmark",
+                    title: "Couldn’t search lyrics",
+                    detail: message,
+                    primaryTitle: "Try Again",
+                    primaryAction: startBroaderSearch,
+                    secondaryTitle: "Back",
+                    secondaryAction: lyricsStore.dismissBroaderSearch
+                )
+            }
         }
     }
 
@@ -126,7 +147,10 @@ struct LyricsView: View {
                 showsProgress: true
             )
         case .available(let lyrics):
-            SyncedLyricsScrollView(lyrics: lyrics)
+            SyncedLyricsScrollView(
+                lyrics: lyrics,
+                onSeek: onSeek
+            )
                 .id(track.id)
         case .unavailable:
             lyricsMessage(
@@ -349,18 +373,22 @@ private struct LyricsCandidateRow: View {
 }
 
 private struct SyncedLyricsScrollView: View {
-    @EnvironmentObject private var player: PlayerStore
     @EnvironmentObject private var progress: PlaybackProgressState
     @EnvironmentObject private var settings: AppSettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let lyrics: SyncedLyrics
+    let onSeek: ((Double) -> Void)?
     private let containsChineseText: Bool
     private let simplifiedLyrics: SyncedLyrics
     private let traditionalLyrics: SyncedLyrics
     @State private var chineseScript: ChineseLyricsScript
 
-    init(lyrics: SyncedLyrics) {
+    init(
+        lyrics: SyncedLyrics,
+        onSeek: ((Double) -> Void)? = nil
+    ) {
         self.lyrics = lyrics
+        self.onSeek = onSeek
         containsChineseText = lyrics.containsChineseText
         simplifiedLyrics = lyrics.converted(to: .simplified)
         traditionalLyrics = lyrics.converted(to: .traditional)
@@ -383,7 +411,7 @@ private struct SyncedLyricsScrollView: View {
                         ForEach(displayedLyrics.lines.indices, id: \.self) { index in
                             Button {
                                 AppHaptics.selection()
-                                player.seek(to: displayedLyrics.lines[index].startTime)
+                                onSeek?(displayedLyrics.lines[index].startTime)
                             } label: {
                                 lyricText(
                                     for: index,
@@ -418,9 +446,14 @@ private struct SyncedLyricsScrollView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(onSeek == nil)
                             .id(index)
                             .accessibilityLabel(displayedLyrics.lines[index].text)
-                            .accessibilityHint("Seeks to this lyric")
+                            .accessibilityHint(
+                                onSeek == nil
+                                    ? "Lyrics follow playback on the other device"
+                                    : "Seeks to this lyric"
+                            )
                             .accessibilityAddTraits(index == activeLine ? .isSelected : [])
                         }
                         Color.clear.frame(height: 100)

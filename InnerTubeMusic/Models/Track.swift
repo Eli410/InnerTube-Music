@@ -86,6 +86,26 @@ struct PlaybackQueue {
     private(set) var tracks: [Track] = []
     private(set) var currentIndex: Int?
 
+    init() {}
+
+    /// Reconstructs a queue by position instead of looking up the current
+    /// track by ID. A playlist may contain the same video more than once, so
+    /// an ID-based restore can select the wrong occurrence.
+    init(restoring tracks: [Track], currentIndex: Int) throws {
+        try restore(tracks: tracks, currentIndex: currentIndex)
+    }
+
+    mutating func restore(tracks: [Track], currentIndex: Int) throws {
+        guard !tracks.isEmpty else {
+            throw PlaybackQueueRestoreError.emptyQueue
+        }
+        guard tracks.indices.contains(currentIndex) else {
+            throw PlaybackQueueRestoreError.invalidCurrentIndex
+        }
+        self.tracks = tracks
+        self.currentIndex = currentIndex
+    }
+
     var currentAndUpcomingTracks: [Track] {
         guard let currentIndex, tracks.indices.contains(currentIndex) else { return [] }
         return Array(tracks[currentIndex...])
@@ -325,6 +345,20 @@ struct PlaybackQueue {
     }
 }
 
+enum PlaybackQueueRestoreError: LocalizedError, Equatable {
+    case emptyQueue
+    case invalidCurrentIndex
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyQueue:
+            "A playback queue cannot be restored without any tracks."
+        case .invalidCurrentIndex:
+            "The playback queue's current position is outside its track list."
+        }
+    }
+}
+
 struct PlaybackQueueWindow {
     let tracks: [Track]
     let currentOffset: Int?
@@ -502,6 +536,7 @@ struct AudioStream: Decodable {
     let client: String
     let userAgent: String
     let duration: Double?
+    let loudnessDb: Double?
 
     var audioQualityLabel: String? {
         guard bitrate > 0 else { return nil }
@@ -513,9 +548,23 @@ struct AudioStream: Decodable {
 struct StreamResolution: Decodable {
     let streams: [AudioStream]
     let diagnostics: StreamDiagnostics?
+    let resolvedVideoID: String?
 }
 
 struct StreamDiagnostics: Decodable {
+    struct PlayerFetch: Decodable {
+        let requestIndex: Int
+        let client: String
+        let status: String
+        let startOffsetMilliseconds: Double?
+        let poTokenMilliseconds: Double?
+        let infoStartOffsetMilliseconds: Double?
+        let infoDurationMilliseconds: Double?
+        let completionOffsetMilliseconds: Double?
+        let durationMilliseconds: Double?
+        let error: String?
+    }
+
     struct POEvent: Decodable {
         let stage: String
         let status: String
@@ -523,6 +572,8 @@ struct StreamDiagnostics: Decodable {
         let client: String?
         let error: String?
         let reason: String?
+        let startOffsetMilliseconds: Double?
+        let durationMilliseconds: Double?
     }
 
     struct Attempt: Decodable {
@@ -533,11 +584,17 @@ struct StreamDiagnostics: Decodable {
         let tokenBinding: String?
         let error: String?
         let reason: String?
+        let readyOffsetMilliseconds: Double?
     }
 
     let generation: Int
     let po: [POEvent]
+    let players: [PlayerFetch]?
     let attempts: [Attempt]
+    let clientPreparationMilliseconds: Double?
+    let firstCandidateReadyMilliseconds: Double?
+    let allPlayerRequestsSettledMilliseconds: Double?
+    let completedMilliseconds: Double?
 
     var logMessages: [String] {
         let poMessages = po.map { event in
@@ -551,6 +608,20 @@ struct StreamDiagnostics: Decodable {
                 detail.map { "detail=\($0)" }
             ].compactMap { $0 }.joined(separator: " ")
         }
+        let playerMessages = (players ?? []).map { player in
+            [
+                "generation=\(generation)",
+                "player=\(player.client)",
+                "request=\(player.requestIndex)",
+                "status=\(player.status)",
+                player.startOffsetMilliseconds.map { "startMs=\($0)" },
+                player.poTokenMilliseconds.map { "poMs=\($0)" },
+                player.infoDurationMilliseconds.map { "infoMs=\($0)" },
+                player.completionOffsetMilliseconds.map { "completedMs=\($0)" },
+                player.durationMilliseconds.map { "durationMs=\($0)" },
+                player.error.map { "detail=\($0)" }
+            ].compactMap { $0 }.joined(separator: " ")
+        }
         let attemptMessages = attempts.map { attempt in
             let detail = attempt.error ?? attempt.reason
             return [
@@ -559,10 +630,11 @@ struct StreamDiagnostics: Decodable {
                 "delivery=\(attempt.delivery)",
                 attempt.tokenBinding.map { "binding=\($0)" },
                 attempt.candidateIndex.map { "candidate=\($0)" },
+                attempt.readyOffsetMilliseconds.map { "readyMs=\($0)" },
                 "status=\(attempt.status)",
                 detail.map { "detail=\($0)" }
             ].compactMap { $0 }.joined(separator: " ")
         }
-        return poMessages + attemptMessages
+        return poMessages + playerMessages + attemptMessages
     }
 }

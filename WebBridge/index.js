@@ -12,8 +12,11 @@ import {
   playlistTrackNeedsArtistEnrichment,
   playlistTrackShouldSearchArtist,
   playlistSummaries,
+  rankArtistTracksByViews,
   relevantArtistSummaries,
   recommendationTracks,
+  searchTracksInSourceOrder,
+  topSearchTrackItems,
   trackMetadata
 } from './metadata.js';
 import {
@@ -21,6 +24,13 @@ import {
   normalizeSearchSuggestions,
   searchSuggestionKey
 } from './search-suggestions.js';
+import {
+  allUsableClientsReportUnavailable,
+  asVideoUnavailableError,
+  isVideoUnavailableError,
+  selectPlaybackFallbackCandidates
+} from './playback-fallback.js';
+import { playbackLoudnessDb } from './playback-loudness.js';
 
 const pendingNetwork = new Map();
 const pendingCalls = new Map();
@@ -29,6 +39,8 @@ const searchSuggestionCache = new Map();
 const searchSuggestionCacheTTL = 5 * 60 * 1000;
 const searchSuggestionCacheLimit = 40;
 const searchCategoryTimeoutMilliseconds = 25_000;
+const topSearchTrackSupplementLimit = 8;
+const playbackFallbackSearchTimeoutMilliseconds = 4_000;
 const playlistContinuationTimeoutMilliseconds = 15_000;
 const playlistArtistSearchTimeoutMilliseconds = 10_000;
 const playlistArtistSearchBatchTimeoutMilliseconds = 15_000;
@@ -50,6 +62,8 @@ function newSessionState(visitorData) {
     visitorData,
     client: undefined,
     clientPromise: undefined,
+    playbackSearchClient: undefined,
+    playbackSearchClientPromise: undefined,
     pendingPoTokens: new Map(),
     poTokens: new Map(),
     poMinterContext: undefined,
@@ -58,6 +72,7 @@ function newSessionState(visitorData) {
     poMinterRetryAt: 0,
     poTokenQueue: Promise.resolve(),
     playlistArtistOverrides: new Map(),
+    playbackAliases: new Map(),
     automixSessionManager: undefined
   };
 }
@@ -227,6 +242,35 @@ function ensureClient(state = sessionState) {
     pending.then(clearPending, clearPending);
   }
   return state.clientPromise;
+}
+
+function ensurePlaybackSearchClient(state = sessionState) {
+  assertCurrentSession(state);
+  if (state.playbackSearchClient) return Promise.resolve(state.playbackSearchClient);
+  if (!state.playbackSearchClientPromise) {
+    // General video search is not accepted by an ANDROID_MUSIC session. Keep a
+    // separate Web client lazy so successful playback never pays for it.
+    const pending = Innertube.create({
+      fetch: nativeFetch,
+      generate_session_locally: true,
+      enable_session_cache: false,
+      client_type: 'WEB',
+      user_agent: navigator.userAgent,
+      retrieve_player: false
+    }).then(value => {
+      assertCurrentSession(state);
+      state.playbackSearchClient = value;
+      return value;
+    });
+    state.playbackSearchClientPromise = pending;
+    const clearPending = () => {
+      if (state.playbackSearchClientPromise === pending) {
+        state.playbackSearchClientPromise = undefined;
+      }
+    };
+    pending.then(clearPending, clearPending);
+  }
+  return state.playbackSearchClientPromise;
 }
 
 async function loadPoInterpreter(state, challenge) {
@@ -454,7 +498,12 @@ async function preparePlayback() {
 async function search(query) {
   const state = sessionState;
   const yt = await ensureClient(state);
-  const [songResult, artistResult, playlistResult] = await Promise.allSettled([
+  const [topResult, songResult, artistResult, playlistResult] = await Promise.allSettled([
+    withDeadline(
+      yt.music.search(query, { type: 'all' }),
+      searchCategoryTimeoutMilliseconds,
+      'Top results search'
+    ),
     withDeadline(
       yt.music.search(query, { type: 'song' }),
       searchCategoryTimeoutMilliseconds,
@@ -473,32 +522,31 @@ async function search(query) {
   ]);
   assertCurrentSession(state);
 
+  if (topResult.status === 'rejected') rethrowIfStale(topResult.reason);
   if (songResult.status === 'rejected') rethrowIfStale(songResult.reason);
   if (artistResult.status === 'rejected') rethrowIfStale(artistResult.reason);
   if (playlistResult.status === 'rejected') rethrowIfStale(playlistResult.reason);
-  if (songResult.status === 'rejected' &&
+  if (topResult.status === 'rejected' &&
+      songResult.status === 'rejected' &&
       artistResult.status === 'rejected' &&
       playlistResult.status === 'rejected') {
-    throw songResult.reason;
+    throw topResult.reason;
   }
 
+  const topPage = topResult.status === 'fulfilled' ? topResult.value : undefined;
   const songPage = songResult.status === 'fulfilled' ? songResult.value : undefined;
   const artistPage = artistResult.status === 'fulfilled' ? artistResult.value : undefined;
   const playlistPage = playlistResult.status === 'fulfilled'
     ? playlistResult.value
     : undefined;
+  const topTrackItems = topSearchTrackItems(topPage, topSearchTrackSupplementLimit);
   const songItems = filteredSearchItems(songPage, 'songs');
   const artistItems = filteredSearchItems(artistPage, 'artists');
   const playlistItems = filteredSearchItems(playlistPage, 'playlists');
-  const seenTracks = new Set();
-  const tracks = Array.from(songItems)
-    .map(trackMetadata)
-    .filter(item => {
-      if (!item.id || !item.title || seenTracks.has(item.id)) return false;
-      seenTracks.add(item.id);
-      return true;
-    })
-    .slice(0, 30);
+  // Prefer the richer filtered-Songs metadata for duplicates, then supplement
+  // it with playable top results (including videos) that Songs omits. Preserve
+  // YouTube Music's result order: Siri plays the first item in this array.
+  const tracks = searchTracksInSourceOrder([...songItems, ...topTrackItems]).slice(0, 30);
   return {
     tracks,
     artists: relevantArtistSummaries(artistItems, query, 3, tracks),
@@ -880,11 +928,29 @@ function rethrowIfStale(error) {
 }
 
 function newStreamDiagnostics(state) {
-  return {
+  const diagnostics = {
     generation: state.generation,
     po: [],
-    attempts: []
+    players: [],
+    attempts: [],
+    clientPreparationMilliseconds: undefined,
+    firstCandidateReadyMilliseconds: undefined,
+    allPlayerRequestsSettledMilliseconds: undefined,
+    completedMilliseconds: undefined
   };
+  Object.defineProperty(diagnostics, '_startedAt', {
+    value: Date.now(),
+    enumerable: false
+  });
+  return diagnostics;
+}
+
+function streamDiagnosticElapsed(diagnostics) {
+  return Math.max(Date.now() - diagnostics._startedAt, 0);
+}
+
+function finishStreamDiagnostics(diagnostics) {
+  diagnostics.completedMilliseconds = streamDiagnosticElapsed(diagnostics);
 }
 
 function isWebPoClient(client) {
@@ -902,28 +968,45 @@ function mediaTokenVariants(client, poTokens) {
 async function prepareGvsPoTokens(state, yt, videoId, diagnostics) {
   const tokens = { video: undefined, session: undefined };
   let context;
+  let startedAt = Date.now();
   try {
     context = await ensurePoMinter(state, yt);
-    diagnostics.po.push({ stage: 'minter', status: 'ready' });
+    diagnostics.po.push({
+      stage: 'minter',
+      status: 'ready',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0)
+    });
   } catch (error) {
     rethrowIfStale(error);
     diagnostics.po.push({
       stage: 'minter',
       status: 'failed',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0),
       error: safeErrorMessage(error)
     });
     return tokens;
   }
 
+  startedAt = Date.now();
   try {
     tokens.video = await poTokenFor(state, yt, videoId, `gvs-video:${videoId}`);
-    diagnostics.po.push({ stage: 'gvs', binding: 'VIDEO', status: 'ready' });
+    diagnostics.po.push({
+      stage: 'gvs',
+      binding: 'VIDEO',
+      status: 'ready',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0)
+    });
   } catch (error) {
     rethrowIfStale(error);
     diagnostics.po.push({
       stage: 'gvs',
       binding: 'VIDEO',
       status: 'failed',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0),
       error: safeErrorMessage(error)
     });
   }
@@ -939,17 +1022,26 @@ async function prepareGvsPoTokens(state, yt, videoId, diagnostics) {
     return tokens;
   }
 
+  startedAt = Date.now();
   try {
     // This cache is scoped to the generation, so the visitor identifier never
     // needs to be exposed in a cache key or diagnostic.
     tokens.session = await poTokenFor(state, yt, visitorData, 'gvs-session');
-    diagnostics.po.push({ stage: 'gvs', binding: 'SESSION', status: 'ready' });
+    diagnostics.po.push({
+      stage: 'gvs',
+      binding: 'SESSION',
+      status: 'ready',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0)
+    });
   } catch (error) {
     rethrowIfStale(error);
     diagnostics.po.push({
       stage: 'gvs',
       binding: 'SESSION',
       status: 'failed',
+      startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0),
+      durationMilliseconds: Math.max(Date.now() - startedAt, 0),
       error: safeErrorMessage(error)
     });
   }
@@ -958,14 +1050,17 @@ async function prepareGvsPoTokens(state, yt, videoId, diagnostics) {
 
 function appendCandidate(candidates, diagnostics, candidate, binding) {
   const candidateIndex = candidates.length;
+  const readyOffsetMilliseconds = streamDiagnosticElapsed(diagnostics);
   candidates.push(candidate);
   diagnostics.attempts.push({
     client: candidate.client.split('-')[0],
     delivery: candidate.delivery,
     status: 'candidate',
     candidateIndex,
+    readyOffsetMilliseconds,
     ...(binding ? { tokenBinding: binding } : {})
   });
+  diagnostics.firstCandidateReadyMilliseconds ??= readyOffsetMilliseconds;
 }
 
 function playbackDuration(info, format) {
@@ -996,54 +1091,121 @@ function aggregateStreamError(diagnostics) {
   return new Error(`Unable to resolve audio${unique.length ? `. ${unique.join('; ')}` : ''}`);
 }
 
-async function streams(videoId, forceRefresh = false) {
-  const state = forceRefresh ? resetSessionState() : sessionState;
+async function resolveStreams(state, videoId) {
   const diagnostics = newStreamDiagnostics(state);
+  const clientStartedAt = Date.now();
   const yt = await ensureClient(state);
+  diagnostics.clientPreparationMilliseconds = Math.max(Date.now() - clientStartedAt, 0);
   const poTokens = await prepareGvsPoTokens(state, yt, videoId, diagnostics);
   assertCurrentSession(state);
 
-  const hlsClients = ['MWEB', 'IOS', 'YTMUSIC', 'ANDROID_VR', 'TV'];
+  // This client is currently the first candidate that passes complete-file
+  // verification in production diagnostics. Starting it first preserves all
+  // fallbacks while avoiding serial probes of known-losing candidates.
+  const hlsClients = ['YTMUSIC', 'MWEB', 'IOS', 'ANDROID_VR', 'TV'];
   const progressiveClients = poTokens.video || poTokens.session ?
-    ['MWEB', 'IOS', 'YTMUSIC', 'ANDROID_VR', 'TV'] :
+    ['YTMUSIC', 'MWEB', 'IOS', 'ANDROID_VR', 'TV'] :
     ['IOS', 'YTMUSIC', 'MWEB', 'ANDROID_VR', 'TV'];
   const infoByClient = new Map();
+  const unavailableClients = new Set();
+  let unavailableError;
   const candidates = [];
 
-  const infoFor = async playbackClient => {
-    if (infoByClient.has(playbackClient)) return infoByClient.get(playbackClient);
-    let playerPoToken;
-    if (isWebPoClient(playbackClient)) {
-      try {
-        // Player tokens are content-bound and deliberately never cached. Every
-        // actual player request receives a newly minted token.
-        playerPoToken = await freshPlayerPoToken(state, yt, videoId);
-        diagnostics.po.push({
-          stage: 'player',
-          client: playbackClient,
-          status: 'ready'
-        });
-      } catch (error) {
-        rethrowIfStale(error);
-        const safeError = safeErrorMessage(error);
-        diagnostics.po.push({
-          stage: 'player',
-          client: playbackClient,
-          status: 'failed',
-          error: safeError
-        });
-        throw new Error(`Player PO token failed: ${safeError}`);
-      }
-    }
-    const options = playerPoToken ?
-      { client: playbackClient, po_token: playerPoToken } :
-      { client: playbackClient };
-    assertCurrentSession(state);
-    const info = await yt.getBasicInfo(videoId, options);
-    assertCurrentSession(state);
-    infoByClient.set(playbackClient, info);
-    return info;
+  const recordUnavailableClient = (client, error) => {
+    unavailableClients.add(client);
+    unavailableError ||= asVideoUnavailableError(error);
   };
+
+  const infoFor = playbackClient => {
+    if (infoByClient.has(playbackClient)) return infoByClient.get(playbackClient);
+    const pending = (async () => {
+      const startedAt = Date.now();
+      const playerFetch = {
+        requestIndex: diagnostics.players.length,
+        client: playbackClient,
+        status: 'started',
+        startOffsetMilliseconds: Math.max(startedAt - diagnostics._startedAt, 0)
+      };
+      diagnostics.players.push(playerFetch);
+      try {
+        let playerPoToken;
+        if (isWebPoClient(playbackClient)) {
+          const poStartedAt = Date.now();
+          try {
+            // Player tokens are content-bound and deliberately never cached. Every
+            // actual player request receives a newly minted token.
+            playerPoToken = await freshPlayerPoToken(state, yt, videoId);
+            playerFetch.poTokenMilliseconds = Math.max(Date.now() - poStartedAt, 0);
+            diagnostics.po.push({
+              stage: 'player',
+              client: playbackClient,
+              status: 'ready',
+              startOffsetMilliseconds: Math.max(poStartedAt - diagnostics._startedAt, 0),
+              durationMilliseconds: playerFetch.poTokenMilliseconds
+            });
+          } catch (error) {
+            rethrowIfStale(error);
+            const safeError = safeErrorMessage(error);
+            playerFetch.poTokenMilliseconds = Math.max(Date.now() - poStartedAt, 0);
+            diagnostics.po.push({
+              stage: 'player',
+              client: playbackClient,
+              status: 'failed',
+              startOffsetMilliseconds: Math.max(poStartedAt - diagnostics._startedAt, 0),
+              durationMilliseconds: playerFetch.poTokenMilliseconds,
+              error: safeError
+            });
+            throw new Error(`Player PO token failed: ${safeError}`);
+          }
+        }
+        const options = playerPoToken ?
+          { client: playbackClient, po_token: playerPoToken } :
+          { client: playbackClient };
+        assertCurrentSession(state);
+        const infoStartedAt = Date.now();
+        playerFetch.infoStartOffsetMilliseconds = Math.max(
+          infoStartedAt - diagnostics._startedAt,
+          0
+        );
+        let info;
+        try {
+          info = await yt.getBasicInfo(videoId, options);
+        } finally {
+          playerFetch.infoDurationMilliseconds = Math.max(Date.now() - infoStartedAt, 0);
+        }
+        assertCurrentSession(state);
+        playerFetch.status = 'succeeded';
+        return info;
+      } catch (error) {
+        playerFetch.status = 'failed';
+        playerFetch.error = safeErrorMessage(error);
+        if (isVideoUnavailableError(error)) {
+          throw asVideoUnavailableError(error);
+        }
+        throw error;
+      } finally {
+        playerFetch.durationMilliseconds = Math.max(Date.now() - startedAt, 0);
+        playerFetch.completionOffsetMilliseconds = streamDiagnosticElapsed(diagnostics);
+      }
+    })();
+    // Cache the in-flight promise as well as its eventual result. The old code
+    // retried a failed getBasicInfo call once for HLS and again for progressive
+    // delivery, and processed all five clients serially.
+    infoByClient.set(playbackClient, pending);
+    return pending;
+  };
+
+  // Start independent client lookups together. allSettled owns every rejection;
+  // the ordered loops below still decide candidate preference deterministically.
+  const usableClients = Array.from(new Set([...hlsClients, ...progressiveClients]))
+    .filter(client => mediaTokenVariants(client, poTokens).length);
+  const allPlayerRequests = Promise.allSettled(
+    usableClients.map(infoFor)
+  ).then(results => {
+    diagnostics.allPlayerRequestsSettledMilliseconds ??=
+      streamDiagnosticElapsed(diagnostics);
+    return results;
+  });
 
   // Prefer YouTube-provided HLS manifests. AVPlayer can consume these directly,
   // so playback starts without downloading a complete MP4 file first.
@@ -1062,6 +1224,7 @@ async function streams(videoId, forceRefresh = false) {
       const info = await infoFor(client);
       const hlsURL = info.streaming_data?.hls_manifest_url;
       if (hlsURL) {
+        const loudnessDb = playbackLoudnessDb(info);
         for (const { binding, token } of variants) {
           appendCandidate(candidates, diagnostics, {
             url: urlWithPoToken(hlsURL, token),
@@ -1070,7 +1233,8 @@ async function streams(videoId, forceRefresh = false) {
             delivery: 'hls',
             client: binding ? `${client}-${binding}` : client,
             userAgent: playbackUserAgent(yt, client),
-            duration: playbackDuration(info)
+            duration: playbackDuration(info),
+            ...(loudnessDb === undefined ? {} : { loudnessDb })
           }, binding);
         }
       } else {
@@ -1083,6 +1247,16 @@ async function streams(videoId, forceRefresh = false) {
       }
     } catch (error) {
       rethrowIfStale(error);
+      if (isVideoUnavailableError(error)) {
+        recordUnavailableClient(client, error);
+        diagnostics.attempts.push({
+          client,
+          delivery: 'hls',
+          status: 'unavailable',
+          reason: safeErrorMessage(error)
+        });
+        continue;
+      }
       diagnostics.attempts.push({
         client,
         delivery: 'hls',
@@ -1112,6 +1286,7 @@ async function streams(videoId, forceRefresh = false) {
       const formatURL = format ? await format.decipher(yt.session.player) : undefined;
       assertCurrentSession(state);
       if (formatURL && format.mime_type?.startsWith('audio/mp4')) {
+        const loudnessDb = playbackLoudnessDb(info, format);
         for (const { binding, token } of variants) {
           appendCandidate(candidates, diagnostics, {
             url: urlWithPoToken(formatURL, token),
@@ -1120,7 +1295,8 @@ async function streams(videoId, forceRefresh = false) {
             delivery: 'progressive',
             client: binding ? `${client}-${binding}` : client,
             userAgent: playbackUserAgent(yt, client),
-            duration: playbackDuration(info, format)
+            duration: playbackDuration(info, format),
+            ...(loudnessDb === undefined ? {} : { loudnessDb })
           }, binding);
         }
         continue;
@@ -1133,6 +1309,16 @@ async function streams(videoId, forceRefresh = false) {
       });
     } catch (error) {
       rethrowIfStale(error);
+      if (isVideoUnavailableError(error)) {
+        recordUnavailableClient(client, error);
+        diagnostics.attempts.push({
+          client,
+          delivery: 'progressive',
+          status: 'unavailable',
+          reason: safeErrorMessage(error)
+        });
+        continue;
+      }
       diagnostics.attempts.push({
         client,
         delivery: 'progressive',
@@ -1142,8 +1328,127 @@ async function streams(videoId, forceRefresh = false) {
     }
   }
   assertCurrentSession(state);
-  if (candidates.length) return { streams: candidates, diagnostics };
+  await allPlayerRequests;
+  if (candidates.length) {
+    finishStreamDiagnostics(diagnostics);
+    return { streams: candidates, diagnostics, resolvedVideoID: videoId };
+  }
+  finishStreamDiagnostics(diagnostics);
+  // Playability can differ by client. Treat the catalog ID as permanently
+  // unavailable only when every client we could actually use reports the same
+  // terminal state; otherwise retain the ordinary retry/fallback behavior.
+  if (allUsableClientsReportUnavailable(usableClients, unavailableClients)) {
+    throw unavailableError;
+  }
   throw aggregateStreamError(diagnostics);
+}
+
+async function exactPlaybackAlternatives(state, source) {
+  const yt = await ensureClient(state);
+  // Search by the two canonical identity fields. Including album text can make
+  // YouTube Music return no shelf even when the exact replacement exists; the
+  // evidence matchers below enforce album or verified-artist identity.
+  const query = [source?.title, source?.artist]
+    .map(value => String(value || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  if (!query) return [];
+
+  const [songResult, videoResult] = await Promise.allSettled([
+    withDeadline(
+      yt.music.search(query, { type: 'song' }),
+      playbackFallbackSearchTimeoutMilliseconds,
+      'Music playback fallback search'
+    ),
+    withDeadline(
+      ensurePlaybackSearchClient(state)
+        .then(searchClient => searchClient.search(query, { type: 'video' })),
+      playbackFallbackSearchTimeoutMilliseconds,
+      'Video playback fallback search'
+    )
+  ]);
+  assertCurrentSession(state);
+
+  if (songResult.status === 'rejected') rethrowIfStale(songResult.reason);
+  if (videoResult.status === 'rejected') rethrowIfStale(videoResult.reason);
+  if (songResult.status === 'rejected' && videoResult.status === 'rejected') {
+    throw songResult.reason;
+  }
+
+  const songPage = songResult.status === 'fulfilled' ? songResult.value : undefined;
+  const videoPage = videoResult.status === 'fulfilled' ? videoResult.value : undefined;
+  const tracks = Array.from(filteredSearchItems(songPage, 'songs'))
+    .map(trackMetadata)
+    .filter(track => track.id && track.title);
+  const videos = Array.from(videoPage?.results || [])
+    .map(item => ({
+      ...trackMetadata(item),
+      isOfficialArtist: item?.author?.is_verified_artist === true
+    }))
+    .filter(track => track.id && track.title);
+  return selectPlaybackFallbackCandidates(
+    source,
+    tracks,
+    videos,
+    source?.excludedVideoIDs
+  ).slice(0, 3);
+}
+
+async function streams(videoId, forceRefresh = false, fallbackSource) {
+  const state = forceRefresh ? resetSessionState() : sessionState;
+  const excludedVideoIDs = new Set(fallbackSource?.excludedVideoIDs || []);
+  let aliasedVideoID = state.playbackAliases.get(videoId);
+  if (aliasedVideoID && excludedVideoIDs.has(aliasedVideoID)) {
+    state.playbackAliases.delete(videoId);
+    aliasedVideoID = undefined;
+  }
+  if (aliasedVideoID) {
+    try {
+      return await resolveStreams(state, aliasedVideoID);
+    } catch (error) {
+      if (!isVideoUnavailableError(error)) throw error;
+      state.playbackAliases.delete(videoId);
+      // The alias went stale. Continue below and perform at most one fresh,
+      // evidence-backed search for the original catalog track.
+    }
+  }
+
+  try {
+    return await resolveStreams(state, videoId);
+  } catch (error) {
+    if (!isVideoUnavailableError(error) || !fallbackSource) throw error;
+    const originalError = asVideoUnavailableError(error);
+    let alternatives;
+    try {
+      alternatives = await exactPlaybackAlternatives(state, fallbackSource);
+    } catch (fallbackSearchError) {
+      rethrowIfStale(fallbackSearchError);
+      // The catalog source is already known to be permanently unavailable.
+      // A best-effort rescue search must not turn that into a generic error
+      // that native code retries three times.
+      throw originalError;
+    }
+    for (const alternative of alternatives) {
+      try {
+        const resolution = await resolveStreams(state, alternative.id);
+        assertCurrentSession(state);
+        return resolution;
+      } catch (fallbackError) {
+        rethrowIfStale(fallbackError);
+        // An exact result can itself be unavailable or lack a usable delivery
+        // for this device. Try the remaining evidence-backed matches once.
+      }
+    }
+    throw originalError;
+  }
+}
+
+function confirmPlaybackAlias(videoId, resolvedVideoId) {
+  const original = String(videoId || '');
+  const replacement = String(resolvedVideoId || '');
+  if (!original || !replacement || original === replacement) return false;
+  sessionState.playbackAliases.set(original, replacement);
+  return true;
 }
 
 window.__innerTubeMusicCancel = id => {
@@ -1172,7 +1477,15 @@ window.__innerTubeMusicInvoke = async (id, method, payload) => {
       method === 'continueAutomixSession' ? await continueAutomixSession(payload) :
       method === 'endAutomixSession' ? await endAutomixSession(payload) :
       method === 'preparePlayback' ? await preparePlayback() :
-      method === 'streams' ? await streams(payload.videoId, payload.forceRefresh === true) :
+      method === 'confirmPlaybackAlias' ? confirmPlaybackAlias(
+        payload.videoId,
+        payload.resolvedVideoId
+      ) :
+      method === 'streams' ? await streams(
+        payload.videoId,
+        payload.forceRefresh === true,
+        payload.fallback
+      ) :
       (() => { throw new Error(`Unknown bridge method: ${method}`); })();
     if (call.cancelled &&
         (method === 'startAutomixSession' || method === 'continueAutomixSession') &&
@@ -1188,7 +1501,8 @@ window.__innerTubeMusicInvoke = async (id, method, payload) => {
     if (!call.cancelled) {
       window.webkit.messageHandlers.bridge.postMessage({
         id,
-        error: safeErrorMessage(error)
+        error: safeErrorMessage(error),
+        ...(typeof error?.code === 'string' ? { errorCode: error.code } : {})
       });
     }
   } finally {

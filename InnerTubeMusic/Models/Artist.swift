@@ -30,21 +30,18 @@ struct MusicSearchResults: Decodable, Equatable {
 }
 
 enum SearchResultCategory: String, CaseIterable, Identifiable {
-    case all = "All"
     case songs = "Songs"
     case artists = "Artists"
     case playlists = "Playlists"
 
     var id: String { rawValue }
 
-    var includesSongs: Bool { self == .all || self == .songs }
-    var includesArtists: Bool { self == .all || self == .artists }
+    var includesSongs: Bool { self == .songs }
+    var includesArtists: Bool { self == .artists }
     var includesPlaylists: Bool { self == .playlists }
 
     func isEmpty(in results: MusicSearchResults) -> Bool {
         switch self {
-        case .all:
-            results.tracks.isEmpty && results.artists.isEmpty
         case .songs:
             results.tracks.isEmpty
         case .artists:
@@ -72,11 +69,43 @@ struct ArtistDetail: Decodable, Equatable {
     let subtitle: String
     let description: String
     let popularSongs: [Track]
+    let allSongs: [Track]
     let releaseGroups: [ArtistReleaseGroup]
     let relatedArtists: [ArtistSummary]
 
     var artwork: URL? { URL(string: artworkURL) }
     var largeArtwork: URL? { artwork }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case artworkURL
+        case subtitle
+        case description
+        case popularSongs
+        case allSongs
+        case releaseGroups
+        case relatedArtists
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        artworkURL = try container.decode(String.self, forKey: .artworkURL)
+        subtitle = try container.decode(String.self, forKey: .subtitle)
+        description = try container.decode(String.self, forKey: .description)
+        popularSongs = try container.decodeIfPresent([Track].self, forKey: .popularSongs) ?? []
+        allSongs = try container.decodeIfPresent([Track].self, forKey: .allSongs) ?? popularSongs
+        releaseGroups = try container.decodeIfPresent(
+            [ArtistReleaseGroup].self,
+            forKey: .releaseGroups
+        ) ?? []
+        relatedArtists = try container.decodeIfPresent(
+            [ArtistSummary].self,
+            forKey: .relatedArtists
+        ) ?? []
+    }
 }
 
 struct ArtistReleaseGroup: Identifiable, Codable, Hashable {

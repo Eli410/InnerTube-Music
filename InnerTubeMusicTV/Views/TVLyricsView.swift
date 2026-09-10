@@ -84,10 +84,7 @@ private struct TVSyncedLyricsView: View {
     let lyrics: TVCompanionLyrics
 
     private var activeLineIndex: Int? {
-        if let exact = lyrics.activeLineIndex(at: companion.elapsed) {
-            return exact
-        }
-        return lyrics.lines.lastIndex(where: { $0.startTime <= companion.elapsed })
+        lyrics.activeLineIndex(at: companion.elapsed)
     }
 
     var body: some View {

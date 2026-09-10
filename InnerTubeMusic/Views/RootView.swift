@@ -9,7 +9,11 @@ struct RootView: View {
     }
 
     @EnvironmentObject private var player: PlayerStore
+    @EnvironmentObject private var playbackHandoff: PlaybackHandoffCoordinator
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var remoteLyrics = LyricsStore(
+        choiceStorageKey: "com.eli.innertubemusic.remoteLyricsChoices.v1"
+    )
     @State private var presentationID = UUID()
     @State private var showingPlayer = false
     @State private var showingQueue = false
@@ -49,7 +53,19 @@ struct RootView: View {
             .accessibilityHidden(isSearchKeyboardVisible)
         }
         .sheet(isPresented: $showingPlayer) {
-            PlayerView(presentationID: presentationID)
+            if let remoteSummary = displayedRemoteSummary {
+                PlayerView(
+                    presentationID: presentationID,
+                    progress: playbackHandoff.remoteProgress,
+                    remoteSummary: remoteSummary
+                )
+                .environmentObject(remoteLyrics)
+            } else {
+                PlayerView(
+                    presentationID: presentationID,
+                    progress: player.progress
+                )
+            }
         }
         .alert("Playback Error", isPresented: Binding(
             get: { player.errorMessage != nil },
@@ -58,6 +74,14 @@ struct RootView: View {
             Button("OK", role: .cancel) { AppHaptics.lightImpact() }
         } message: {
             Text(player.errorMessage ?? "Unable to play this song.")
+        }
+        .alert("Playback Handoff", isPresented: Binding(
+            get: { playbackHandoff.transferError != nil },
+            set: { if !$0 { playbackHandoff.clearTransferError() } }
+        )) {
+            Button("OK", role: .cancel) { playbackHandoff.clearTransferError() }
+        } message: {
+            Text(playbackHandoff.transferError ?? "Unable to move playback.")
         }
         .onAppear {
             player.setPresentationActive(
@@ -105,22 +129,72 @@ struct RootView: View {
             guard NowPlayingDeepLink.matches(url) else { return }
             openNowPlaying()
         }
+        .userActivity(
+            PlaybackHandoffActivityKeys.activityType,
+            isActive: playbackHandoff.shouldAdvertise
+        ) { activity in
+            playbackHandoff.configure(activity)
+        }
+        .onContinueUserActivity(
+            PlaybackHandoffActivityKeys.activityType
+        ) { activity in
+            playbackHandoff.continueUserActivity(activity)
+        }
+        .task {
+            await playbackHandoff.refresh()
+        }
+        .task(id: remoteLyricsLookupTrack) {
+            guard let remoteLyricsLookupTrack else { return }
+            await loadRemoteLyrics(remoteLyricsLookupTrack)
+        }
     }
 
     @ViewBuilder
     private var miniPlayer: some View {
-        if player.currentTrack != nil, !isSearchKeyboardVisible {
-            MiniPlayerView(showingPlayer: $showingPlayer)
+        if !isSearchKeyboardVisible {
+            if let remoteSummary = displayedRemoteSummary {
+                MiniPlayerView(
+                    showingPlayer: $showingPlayer,
+                    remoteSummary: remoteSummary
+                )
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
+            } else if player.currentTrack != nil {
+                MiniPlayerView(showingPlayer: $showingPlayer)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+            }
         }
     }
 
     private func openNowPlaying() {
-        guard player.currentTrack != nil else { return }
+        guard player.currentTrack != nil || displayedRemoteSummary?.track != nil else { return }
         showingQueue = false
         isSearchKeyboardVisible = false
         showingPlayer = true
+    }
+
+    private var remoteLyricsLookupTrack: Track? {
+        displayedRemoteSummary?.track?.lyricsLookupTrack
+    }
+
+    private var displayedRemoteSummary: RemotePlaybackSummary? {
+        guard playbackHandoff.shouldPresentRemotePlayback,
+              playbackHandoff.remoteSummary?.track != nil else { return nil }
+        return playbackHandoff.remoteSummary
+    }
+
+    private func loadRemoteLyrics(_ track: Track) async {
+        await remoteLyrics.load(track)
+        guard case .failed = remoteLyrics.phase else { return }
+
+        do {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+            return
+        }
+        guard remoteLyricsLookupTrack == track else { return }
+        await remoteLyrics.load(track, force: true)
     }
 }
 

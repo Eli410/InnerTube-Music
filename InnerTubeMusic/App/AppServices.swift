@@ -76,24 +76,33 @@ final class AppServices {
     static let shared = AppServices()
 
     let settings: AppSettingsStore
+    let equalizer: EqualizerStore
     let errorLog: ErrorLogStore
+    let playbackLog: PlaybackLogStore
     let youtube: YouTubeService
     let library: LibraryStore
     let listeningHistory: ListeningHistoryStore
     let searchHistory: SearchHistoryStore
     let playbackHabits: PlaybackHabitStore
     let homeRecommendations: HomeRecommendationsStore
+    let artistMixes: ArtistMixStore
     let player: PlayerStore
     let lyrics: LyricsStore
     let lyricsWidget: LyricsWidgetStatePublisher
     let discordPresence: DiscordPresenceStore
     let tvCompanion: TVCompanionServer
+    let watchCompanion: WatchCompanionController
+    let playbackHandoff: PlaybackHandoffCoordinator
 
     private init() {
         let settings = AppSettingsStore()
+        let equalizer = EqualizerStore()
+        self.equalizer = equalizer
         let errorLog = ErrorLogStore()
+        let playbackLog = PlaybackLogStore()
         self.settings = settings
         self.errorLog = errorLog
+        self.playbackLog = playbackLog
         AppErrorReporter.install { [weak errorLog] entry in
             Task { @MainActor [weak errorLog] in
                 errorLog?.record(entry)
@@ -111,14 +120,18 @@ final class AppServices {
         self.listeningHistory = listeningHistory
         self.playbackHabits = playbackHabits
         homeRecommendations = HomeRecommendationsStore(youtube: youtube)
+        artistMixes = ArtistMixStore(youtube: youtube)
         let player = PlayerStore(
             youtube: youtube,
             lyrics: lyrics,
             listeningHistory: listeningHistory,
             playbackHabits: playbackHabits,
-            settings: settings
+            settings: settings,
+            playbackLog: playbackLog,
+            equalizer: equalizer
         )
         self.player = player
+        playbackHandoff = PlaybackHandoffCoordinator(player: player)
         lyricsWidget = LyricsWidgetStatePublisher(
             player: player,
             lyrics: lyrics,
@@ -130,5 +143,13 @@ final class AppServices {
             lyrics: lyrics
         )
         tvCompanion = TVCompanionServer(player: player, lyrics: lyrics)
+        watchCompanion = WatchCompanionController(
+            player: player,
+            youtube: youtube,
+            library: library,
+            listeningHistory: listeningHistory,
+            searchHistory: searchHistory,
+            homeRecommendations: homeRecommendations
+        )
     }
 }

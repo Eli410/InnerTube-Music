@@ -4,38 +4,31 @@ struct MacNowPlayingView: View {
     @EnvironmentObject private var player: PlayerStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var progress: PlaybackProgressState
+    @EnvironmentObject private var playbackHandoff: PlaybackHandoffCoordinator
+    var remoteSummary: RemotePlaybackSummary?
     @State private var isScrubbing = false
     @State private var scrubValue = 0.0
 
     var body: some View {
         Group {
-            if let track = player.currentTrack {
-                GeometryReader { proxy in
-                    if proxy.size.width >= 820 {
-                        HStack(alignment: .center, spacing: 38) {
-                            nowPlayingColumn(track)
-                                .frame(minWidth: 300, maxWidth: 390)
-                            MacPanel(padding: 0) {
-                                MacLyricsView()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: 610)
-                        }
-                        .padding(38)
-                    } else {
-                        ScrollView {
-                            VStack(spacing: 32) {
-                                nowPlayingColumn(track)
-                                    .frame(maxWidth: 430)
-                                MacPanel(padding: 0) {
-                                    MacLyricsView()
-                                        .frame(minHeight: 430)
-                                }
-                            }
-                            .padding(28)
-                            .frame(maxWidth: .infinity)
-                        }
-                    }
-                }
+            if let remoteTrack = remoteSummary?.track {
+                nowPlayingContent(
+                    track: remoteTrack.lyricsLookupTrack,
+                    elapsed: progress.elapsed,
+                    duration: progress.duration,
+                    isPlaying: remoteTrack.isPlaying,
+                    isLoading: false,
+                    isRemote: true
+                )
+            } else if let track = player.currentTrack {
+                nowPlayingContent(
+                    track: track,
+                    elapsed: progress.elapsed,
+                    duration: progress.duration,
+                    isPlaying: player.isPlaying,
+                    isLoading: player.isLoading,
+                    isRemote: false
+                )
             } else {
                 ContentUnavailableView(
                     "Nothing playing",
@@ -45,14 +38,76 @@ struct MacNowPlayingView: View {
             }
         }
         .background(nowPlayingBackground)
-        .navigationTitle("Now Playing")
         .onAppear { scrubValue = progress.elapsed }
         .onChange(of: progress.elapsed) { _, elapsed in
-            if !isScrubbing { scrubValue = elapsed }
+            if remoteSummary == nil, !isScrubbing { scrubValue = elapsed }
         }
     }
 
-    private func nowPlayingColumn(_ track: Track) -> some View {
+    private func nowPlayingContent(
+        track: Track,
+        elapsed: Double,
+        duration: Double,
+        isPlaying: Bool,
+        isLoading: Bool,
+        isRemote: Bool
+    ) -> some View {
+        GeometryReader { proxy in
+            if proxy.size.width >= 820 {
+                HStack(alignment: .center, spacing: 38) {
+                    nowPlayingColumn(
+                        track,
+                        elapsed: elapsed,
+                        duration: duration,
+                        isPlaying: isPlaying,
+                        isLoading: isLoading,
+                        isRemote: isRemote
+                    )
+                    .frame(minWidth: 300, maxWidth: 390)
+                    MacPanel(padding: 0) {
+                        MacLyricsView(
+                            trackOverride: isRemote ? track : nil,
+                            allowsSeeking: !isRemote
+                        )
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: 610)
+                }
+                .padding(38)
+            } else {
+                ScrollView {
+                    VStack(spacing: 32) {
+                        nowPlayingColumn(
+                            track,
+                            elapsed: elapsed,
+                            duration: duration,
+                            isPlaying: isPlaying,
+                            isLoading: isLoading,
+                            isRemote: isRemote
+                        )
+                        .frame(maxWidth: 430)
+                        MacPanel(padding: 0) {
+                            MacLyricsView(
+                                trackOverride: isRemote ? track : nil,
+                                allowsSeeking: !isRemote
+                            )
+                            .frame(minHeight: 430)
+                        }
+                    }
+                    .padding(28)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private func nowPlayingColumn(
+        _ track: Track,
+        elapsed: Double,
+        duration: Double,
+        isPlaying: Bool,
+        isLoading: Bool,
+        isRemote: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             ArtworkView(url: track.largeArtwork, cornerRadius: 22)
                 .aspectRatio(1, contentMode: .fit)
@@ -71,6 +126,12 @@ struct MacNowPlayingView: View {
                             .font(.subheadline)
                             .foregroundStyle(.tertiary)
                     }
+                    if isRemote {
+                        Text(remotePlaybackLocation)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.innerTubeAccent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -88,24 +149,29 @@ struct MacNowPlayingView: View {
 
             VStack(spacing: 12) {
                 Slider(
-                    value: $scrubValue,
-                    in: 0...max(progress.duration, 1),
+                    value: Binding(
+                        get: { isRemote ? elapsed : scrubValue },
+                        set: { if !isRemote { scrubValue = $0 } }
+                    ),
+                    in: 0...max(duration, 1),
                     onEditingChanged: { editing in
+                        guard !isRemote else { return }
                         isScrubbing = editing
                         if !editing { player.seek(to: scrubValue) }
                     }
                 )
                 .tint(.innerTubeAccent)
+                .disabled(isRemote)
 
                 HStack {
-                    Text(Track.format(time: scrubValue))
+                    Text(Track.format(time: isRemote ? elapsed : scrubValue))
                     Spacer()
-                    if let quality = player.audioQualityLabel {
+                    if !isRemote, let quality = player.audioQualityLabel {
                         Text(quality)
                             .foregroundStyle(.tertiary)
                     }
                     Spacer()
-                    Text(progress.duration > 0 ? Track.format(time: progress.duration) : "0:00")
+                    Text(duration > 0 ? Track.format(time: duration) : "0:00")
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -117,30 +183,61 @@ struct MacNowPlayingView: View {
                         .font(.title2)
                 }
                 .buttonStyle(.borderless)
+                .disabled(isRemote)
 
-                Button { player.togglePlayback() } label: {
-                    ZStack {
-                        Circle()
-                            .fill(.white)
-                            .frame(width: 54, height: 54)
-                        if player.isLoading {
-                            ProgressView()
-                                .tint(Color.innerTubeBackground)
-                        } else {
-                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.title3.bold())
-                                .foregroundStyle(Color.innerTubeBackground)
-                                .offset(x: player.isPlaying ? 0 : 2)
+                if isRemote {
+                    Button {
+                        Task { await playbackHandoff.takeOver() }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 54, height: 54)
+                            if playbackHandoff.transferPhase.isInProgress {
+                                ProgressView()
+                                    .tint(Color.innerTubeBackground)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(Color.innerTubeBackground)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+                    .disabled(
+                        playbackHandoff.transferPhase.isInProgress
+                            || !playbackHandoff.canTakeOver
+                    )
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .help(takeoverHelp)
+                    .accessibilityLabel("Take Over")
+                } else {
+                    Button { player.togglePlayback() } label: {
+                        ZStack {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 54, height: 54)
+                            if isLoading {
+                                ProgressView()
+                                    .tint(Color.innerTubeBackground)
+                            } else {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(Color.innerTubeBackground)
+                                    .offset(x: isPlaying ? 0 : 2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(isPlaying ? "Pause" : "Play")
                 }
-                .buttonStyle(.plain)
 
                 Button { player.next() } label: {
                     Image(systemName: "forward.fill")
                         .font(.title2)
                 }
                 .buttonStyle(.borderless)
+                .disabled(isRemote)
             }
             .frame(maxWidth: .infinity)
         }
@@ -162,5 +259,22 @@ struct MacNowPlayingView: View {
             )
         }
         .ignoresSafeArea()
+    }
+
+    private var takeoverHelp: String {
+        guard let ownerName = remoteOwnerDisplayName else {
+            return "Continue playback on this Mac"
+        }
+        return "Stop playback on \(ownerName) and continue it on this Mac"
+    }
+
+    private var remotePlaybackLocation: String {
+        "Playing on \(remoteOwnerDisplayName ?? "another device")"
+    }
+
+    private var remoteOwnerDisplayName: String? {
+        guard let owner = remoteSummary?.owner else { return nil }
+        let name = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? owner.platform.displayName : name
     }
 }

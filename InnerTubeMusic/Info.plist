@@ -54,7 +54,11 @@
     <string>INMediaCategoryMusic</string>
   </array>
   <key>NSSiriUsageDescription</key>
-  <string>Use Siri to search for and play music while driving.</string>
+  <string>Use Siri to search for and play music from iPhone, CarPlay, or Apple Watch.</string>
+  <key>NSUserActivityTypes</key>
+  <array>
+    <string>com.eli.innertubemusic.playback-continuation</string>
+  </array>
   <key>NSApplicationServices</key>
   <dict>
     <key>Advertises</key>
@@ -96,6 +100,7 @@
   <key>UIBackgroundModes</key>
   <array>
     <string>audio</string>
+    <string>remote-notification</string>
   </array>
   <key>NSAppTransportSecurity</key>
   <dict>

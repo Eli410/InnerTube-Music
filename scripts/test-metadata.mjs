@@ -13,6 +13,8 @@ import {
   rankArtistTracksByViews,
   relevantArtistSummaries,
   recommendationTracks,
+  searchTracksInSourceOrder,
+  topSearchTrackItems,
   trackMetadata
 } from '../WebBridge/metadata.js';
 
@@ -91,6 +93,66 @@ if (JSON.stringify(rankedArtistTracks.map(track => track.id)) !==
 }
 if (lifetimeViewCount({ views: '2.5B views' }) !== 2_500_000_000) {
   throw new Error('View-count suffix parsing failed.');
+}
+
+const sourceOrderedSearchTracks = searchTracksInSourceOrder([
+  {
+    id: 'first',
+    title: 'First result',
+    artists: [{ name: 'Fixture Artist' }],
+    views: '10 plays'
+  },
+  {
+    id: 'second',
+    title: 'Second result',
+    artists: [{ name: 'Fixture Artist' }],
+    views: '10B plays'
+  },
+  {
+    id: 'first',
+    title: 'Duplicate first result',
+    artists: [{ name: 'Fixture Artist' }]
+  }
+]);
+if (JSON.stringify(sourceOrderedSearchTracks.map(track => track.id)) !==
+    JSON.stringify(['first', 'second'])) {
+  throw new Error(
+    `Search result source order was not preserved: ${JSON.stringify(sourceOrderedSearchTracks)}`
+  );
+}
+
+const promotedSearchItems = topSearchTrackItems({
+  contents: [
+    { type: 'MusicCardShelf', contents: [] },
+    {
+      contents: [{
+        id: 'video',
+        item_type: 'video',
+        title: 'Video',
+        authors: [{ name: 'Video Artist' }]
+      }]
+    },
+    { contents: [{ id: 'artist', item_type: 'artist', title: 'Artist' }] },
+    {
+      contents: [{
+        id: 'song',
+        item_type: 'song',
+        title: 'Song',
+        artists: [{ name: 'Song Artist' }]
+      }]
+    },
+    { contents: [{ id: 'album', item_type: 'album', title: 'Album' }] },
+    {
+      item_type: 'video',
+      id: 'direct-video',
+      title: 'Direct Video',
+      authors: [{ name: 'Direct Artist' }]
+    }
+  ]
+}, 2);
+if (JSON.stringify(promotedSearchItems.map(item => item.id)) !==
+    JSON.stringify(['video', 'song'])) {
+  throw new Error(`Unexpected promoted search items: ${JSON.stringify(promotedSearchItems)}`);
 }
 if (tracks[1].artist !== 'Wrapped Artist' || tracks[1].artworkURL !== 'large') {
   throw new Error(`Wrapped recommendation metadata was not normalized: ${JSON.stringify(tracks[1])}`);
@@ -209,9 +271,16 @@ if (artists.length !== 1 || artists[0].subtitle !== '12M monthly audience' || ar
 
 const playlists = playlistSummaries([
   {
+    id: 'VLPL-smaller',
+    title: { text: 'Smaller Playlist' },
+    subtitle: { text: 'Fixture Curator • 800K views' },
+    thumbnails: [{ url: 'playlist-smaller', width: 544, height: 544 }]
+  },
+  {
     id: 'VLPL-fixture',
     title: { text: 'Fixture Playlist' },
     subtitle: { text: 'Fixture Curator • 25 songs' },
+    views: '2.5M views',
     author: { name: 'Fixture Curator', channel_id: 'UC-curator' },
     item_count: '25 songs',
     thumbnails: [
@@ -228,11 +297,12 @@ const playlists = playlistSummaries([
   }
 ]);
 
-if (playlists.length !== 1 ||
+if (playlists.length !== 2 ||
     playlists[0].id !== 'VLPL-fixture' ||
     playlists[0].title !== 'Fixture Playlist' ||
     playlists[0].subtitle !== 'Fixture Curator • 25 songs' ||
-    playlists[0].artworkURL !== 'playlist-large') {
+    playlists[0].artworkURL !== 'playlist-large' ||
+    playlists[1].id !== 'VLPL-smaller') {
   throw new Error(`Playlist search metadata was not normalized: ${JSON.stringify(playlists)}`);
 }
 
@@ -491,11 +561,52 @@ if (detail.artworkURL !== 'wide-banner' ||
       JSON.stringify(['top-hit', 'top-song', 'top-unknown'])) {
   throw new Error(`Artist header or songs were not normalized: ${JSON.stringify(detail)}`);
 }
+if (JSON.stringify(detail.allSongs.map(track => track.id)) !==
+    JSON.stringify(['top-hit', 'top-song', 'top-unknown'])) {
+  throw new Error(`Artist all-songs catalog was not preserved: ${JSON.stringify(detail)}`);
+}
 if (detail.subtitle !== '12M monthly audience') {
   throw new Error(`Artist audience was not preserved in detail metadata: ${JSON.stringify(detail)}`);
 }
 if (detail.releaseGroups[0]?.releases[0]?.year !== '2024' || detail.relatedArtists[0]?.id !== 'UC-related') {
   throw new Error(`Artist releases or related artists were not normalized: ${JSON.stringify(detail)}`);
+}
+
+const popularityRankedReleases = artistPageMetadata({
+  header: { title: { text: 'Popular Albums Artist' } },
+  sections: [{
+    title: { text: 'Top songs' },
+    contents: [{
+      id: 'smaller-album-track',
+      title: 'Smaller Album Track',
+      artists: [{ name: 'Popular Albums Artist' }],
+      album: { id: 'MPR-smaller', name: 'Smaller Album' },
+      views: '12M views'
+    }, {
+      id: 'hit-album-track',
+      title: 'Hit Album Track',
+      artists: [{ name: 'Popular Albums Artist' }],
+      album: { id: 'MPR-hit', name: 'Hit Album' },
+      views: '900M views'
+    }]
+  }, {
+    title: { text: 'Albums' },
+    contents: [{
+      id: 'MPR-smaller',
+      title: { text: 'Smaller Album' }
+    }, {
+      id: 'MPR-unknown',
+      title: { text: 'Unknown Popularity Album' }
+    }, {
+      id: 'MPR-hit',
+      title: { text: 'Hit Album' }
+    }]
+  }]
+}, 'UC-popular-albums');
+
+if (JSON.stringify(popularityRankedReleases.releaseGroups[0]?.releases.map(release => release.id)) !==
+    JSON.stringify(['MPR-hit', 'MPR-smaller', 'MPR-unknown'])) {
+  throw new Error(`Artist releases were not popularity ranked: ${JSON.stringify(popularityRankedReleases)}`);
 }
 
 const expandedDetail = artistPageMetadata({
@@ -511,6 +622,11 @@ if (expandedDetail.popularSongs.length !== 10 ||
     expandedDetail.popularSongs[0]?.id !== 'expanded-12' ||
     expandedDetail.popularSongs.at(-1)?.id !== 'expanded-3') {
   throw new Error(`Expanded popular songs were not capped at 10: ${JSON.stringify(expandedDetail)}`);
+}
+if (expandedDetail.allSongs.length !== 12 ||
+    expandedDetail.allSongs[0]?.id !== 'expanded-12' ||
+    expandedDetail.allSongs.at(-1)?.id !== 'expanded-1') {
+  throw new Error(`Expanded all-songs catalog was not popularity ranked: ${JSON.stringify(expandedDetail)}`);
 }
 
 const album = albumPageMetadata({

@@ -42,10 +42,13 @@ struct PlayerView: View {
     @EnvironmentObject private var player: PlayerStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var lyricsStore: LyricsStore
+    @EnvironmentObject private var playbackHandoff: PlaybackHandoffCoordinator
+    @ObservedObject private var playbackProgress: PlaybackProgressState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let presentationID: UUID
+    var remoteSummary: RemotePlaybackSummary?
     @State private var showingLyrics = false
     @State private var artistNavigationPath: [ArtistSummary] = []
     @State private var artistLookupTask: Task<Void, Never>?
@@ -59,6 +62,16 @@ struct PlayerView: View {
     @State private var artistPickerRequestID = UUID()
     @State private var showingArtistQueue = false
     @AccessibilityFocusState private var artistPickerTitleFocused: Bool
+
+    init(
+        presentationID: UUID,
+        progress: PlaybackProgressState,
+        remoteSummary: RemotePlaybackSummary? = nil
+    ) {
+        self.presentationID = presentationID
+        _playbackProgress = ObservedObject(wrappedValue: progress)
+        self.remoteSummary = remoteSummary
+    }
 
     var body: some View {
         NavigationStack(path: $artistNavigationPath) {
@@ -75,9 +88,16 @@ struct PlayerView: View {
                     ArtistView(artist: artist)
                 }
         }
+            // Keep the presentation subscribed to the selected progress source.
+            // An already-open sheet changes from remote to local progress when
+            // this device completes a takeover.
+            .environmentObject(playbackProgress)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !artistNavigationPath.isEmpty, player.currentTrack != nil {
-                    MiniPlayerView(showingPlayer: artistPlayerPresentation)
+                if !artistNavigationPath.isEmpty, displayedTrack != nil {
+                    MiniPlayerView(
+                        showingPlayer: artistPlayerPresentation,
+                        remoteSummary: remoteSummary
+                    )
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                 }
@@ -107,7 +127,7 @@ struct PlayerView: View {
                 artistLookupTask?.cancel()
                 artistPickerHydrationTask?.cancel()
             }
-            .onChange(of: player.currentTrack?.id) { _, trackID in
+            .onChange(of: displayedTrack?.id) { _, trackID in
                 artistLookupTask?.cancel()
                 artistLookupTask = nil
                 artistLookupRequestID = UUID()
@@ -148,7 +168,11 @@ struct PlayerView: View {
                         .frame(width: 44, height: 44)
                         .accessibilityHidden(true)
                     Spacer()
-                    Text("NOW PLAYING").font(.caption.bold()).tracking(1.3)
+                    Text(remotePlaybackStatus ?? "NOW PLAYING")
+                        .font(.caption.bold())
+                        .tracking(remoteSummary == nil ? 1.3 : 0.2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Spacer()
                     Button {
                         setLyricsVisible(!showingLyrics)
@@ -160,12 +184,13 @@ struct PlayerView: View {
                     }
                     .accessibilityLabel(showingLyrics ? "Show artwork" : "Show lyrics")
                 }
-                if let track = player.currentTrack {
+                if let track = displayedTrack {
                     Group {
                         if showingLyrics {
                             LyricsView(
                                 track: track,
-                                onShowArtwork: { setLyricsVisible(false) }
+                                onShowArtwork: { setLyricsVisible(false) },
+                                onSeek: remoteSummary == nil ? { player.seek(to: $0) } : nil
                             )
                                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
                         } else {
@@ -195,7 +220,7 @@ struct PlayerView: View {
         GeometryReader { geometry in
             if geometry.size.height < 300 || dynamicTypeSize.isAccessibilitySize {
                 let topMargin: CGFloat = 12
-                let qualityHeight: CGFloat = player.audioQualityLabel == nil ? 0 : 20
+                let qualityHeight: CGFloat = displayedAudioQualityLabel == nil ? 0 : 20
                 let artworkSide = min(
                     max(geometry.size.height - qualityHeight - topMargin, 0),
                     geometry.size.width * 0.42
@@ -214,7 +239,7 @@ struct PlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
                 let topMargin: CGFloat = 12
-                let qualityHeight: CGFloat = player.audioQualityLabel == nil ? 0 : 20
+                let qualityHeight: CGFloat = displayedAudioQualityLabel == nil ? 0 : 20
                 let fallbackArtworkSide = min(
                     geometry.size.width,
                     max(geometry.size.height - 170 - qualityHeight - topMargin, 100)
@@ -257,7 +282,7 @@ struct PlayerView: View {
                 .frame(width: side, height: side)
                 .shadow(color: .black.opacity(0.45), radius: shadowRadius, y: shadowY)
 
-            if let quality = player.audioQualityLabel {
+            if let quality = displayedAudioQualityLabel {
                 Text(quality)
                     .font(.caption2)
                     .foregroundStyle(Color.gray)
@@ -272,7 +297,7 @@ struct PlayerView: View {
         VStack(alignment: .leading, spacing: 0) {
             if showsLyricPreview {
                 LyricPreviewButton(
-                    phase: lyricsStore.phase,
+                    phase: displayedLyricsPhase,
                     onShowLyrics: { setLyricsVisible(true) }
                 )
             }
@@ -283,7 +308,7 @@ struct PlayerView: View {
     }
 
     private var showsLyricPreview: Bool {
-        switch lyricsStore.phase {
+        switch displayedLyricsPhase {
         case .idle, .loading, .available:
             return true
         case .unavailable, .failed:
@@ -495,7 +520,7 @@ struct PlayerView: View {
                 )
                 try Task.checkCancellation()
                 guard artistLookupRequestID == requestID,
-                      player.currentTrack?.id == track.id else { return }
+                      displayedTrack?.id == track.id else { return }
 
                 var choices = artists.map { artist in
                     ArtistChoice(
@@ -526,7 +551,7 @@ struct PlayerView: View {
                 artistLookupTask = nil
             } catch {
                 guard artistLookupRequestID == requestID,
-                      player.currentTrack?.id == track.id else { return }
+                      displayedTrack?.id == track.id else { return }
                 AppErrorReporter.record(
                     error,
                     source: "PlayerView.trackArtists",
@@ -864,7 +889,7 @@ struct PlayerView: View {
                 let results = try await youtube.search(artistName)
                 try Task.checkCancellation()
                 guard artistLookupRequestID == requestID,
-                      player.currentTrack?.id == trackID else { return }
+                      displayedTrack?.id == trackID else { return }
 
                 resolvingArtistTrackID = nil
                 artistLookupTask = nil
@@ -903,8 +928,35 @@ struct PlayerView: View {
         }
     }
 
+    private var displayedTrack: Track? {
+        remoteSummary?.track?.lyricsLookupTrack ?? player.currentTrack
+    }
+
+    private var remotePlaybackStatus: String? {
+        remoteOwnerDisplayName.map { "Playing on \($0)" }
+    }
+
+    private var remoteOwnerDisplayName: String? {
+        guard let owner = remoteSummary?.owner else { return nil }
+        let name = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? owner.platform.displayName : name
+    }
+
+    private var displayedAudioQualityLabel: String? {
+        remoteSummary == nil ? player.audioQualityLabel : nil
+    }
+
+    private var displayedLyricsPhase: LyricsPhase {
+        guard lyricsStore.currentTrackID == displayedTrack?.id else {
+            return .loading
+        }
+        return lyricsStore.phase
+    }
+
     private var progress: some View {
-        PlaybackTimelineView(onSeek: { player.seek(to: $0) })
+        PlaybackTimelineView(
+            onSeek: remoteSummary == nil ? { player.seek(to: $0) } : nil
+        )
     }
 
     private var controls: some View {
@@ -916,17 +968,46 @@ struct PlayerView: View {
                 Image(systemName: "backward.fill").font(.title)
             }
                 .accessibilityLabel("Previous track or restart song")
+                .disabled(remoteSummary != nil)
+                .opacity(remoteSummary == nil ? 1 : 0.58)
             Button {
                 AppHaptics.mediumImpact()
-                player.togglePlayback()
+                if remoteSummary != nil {
+                    Task { await playbackHandoff.takeOver() }
+                } else {
+                    player.togglePlayback()
+                }
             } label: {
                 ZStack {
                     Circle().fill(.white).frame(width: 72, height: 72)
-                    if player.isLoading { ProgressView().tint(.black) }
-                    else { Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.title).foregroundStyle(.black).offset(x: player.isPlaying ? 0 : 2) }
+                    if isTakingOver || (player.isLoading && remoteSummary == nil) {
+                        ProgressView().tint(.black)
+                    } else {
+                        Image(
+                            systemName: remoteSummary == nil
+                                ? (player.isPlaying ? "pause.fill" : "play.fill")
+                                : "arrow.triangle.2.circlepath"
+                        )
+                            .font(.title)
+                            .foregroundStyle(.black)
+                            .offset(x: remoteSummary == nil && !player.isPlaying ? 2 : 0)
+                    }
                 }
             }
-            .accessibilityLabel(player.isLoading ? "Stop loading" : (player.isPlaying ? "Pause" : "Play"))
+            .disabled(
+                remoteSummary != nil
+                    && (isTakingOver || !playbackHandoff.canTakeOver)
+            )
+            .accessibilityLabel(
+                remoteSummary == nil
+                    ? (player.isLoading ? "Stop loading" : (player.isPlaying ? "Pause" : "Play"))
+                    : (isTakingOver ? "Moving playback" : "Take Over")
+            )
+            .accessibilityHint(
+                remoteOwnerDisplayName.map {
+                    "Stops playback on \($0) and continues it here"
+                } ?? ""
+            )
             Button {
                 AppHaptics.mediumImpact()
                 player.next()
@@ -934,9 +1015,15 @@ struct PlayerView: View {
                 Image(systemName: "forward.fill").font(.title)
             }
                 .accessibilityLabel("Next track")
+                .disabled(remoteSummary != nil)
+                .opacity(remoteSummary == nil ? 1 : 0.58)
         }
         .buttonStyle(.plain)
         .padding(.top, 22)
+    }
+
+    private var isTakingOver: Bool {
+        remoteSummary != nil && playbackHandoff.transferPhase.isInProgress
     }
 
     private var upwardLyricsSwipe: some Gesture {
@@ -968,12 +1055,15 @@ struct PlayerView: View {
 
 private struct PlaybackTimelineView: View {
     @EnvironmentObject private var progress: PlaybackProgressState
-    let onSeek: (Double) -> Void
+    let onSeek: ((Double) -> Void)?
 
     var body: some View {
         VStack(spacing: 5) {
             Slider(
-                value: Binding(get: { progress.elapsed }, set: onSeek),
+                value: Binding(
+                    get: { progress.elapsed },
+                    set: { onSeek?($0) }
+                ),
                 in: 0...max(progress.duration, 1),
                 onEditingChanged: { isEditing in
                     if isEditing {
@@ -984,6 +1074,7 @@ private struct PlaybackTimelineView: View {
                 }
             )
             .tint(.white)
+            .disabled(onSeek == nil)
             HStack {
                 Text(Track.format(time: progress.elapsed))
                 Spacer()

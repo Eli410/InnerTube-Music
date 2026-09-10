@@ -5,10 +5,12 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "npm run test:automix && npm run test:metadata && npm run test:suggestions",
+    "test": "npm run test:automix && npm run test:metadata && npm run test:suggestions && npm run test:fallback && npm run test:loudness",
     "build:bridge": "esbuild WebBridge/index.js --bundle --minify --format=iife --platform=browser --target=safari16 --outfile=InnerTubeMusic/Resources/youtube-bridge.js",
     "test:automix": "esbuild scripts/test-automix-session.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-automix-session-test.mjs && node /tmp/innertube-music-automix-session-test.mjs",
     "test:metadata": "esbuild scripts/test-metadata.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-metadata-test.mjs && node /tmp/innertube-music-metadata-test.mjs",
+    "test:fallback": "esbuild scripts/test-playback-fallback.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-playback-fallback-test.mjs && node /tmp/innertube-music-playback-fallback-test.mjs",
+    "test:loudness": "esbuild scripts/test-playback-loudness.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-playback-loudness-test.mjs && node /tmp/innertube-music-playback-loudness-test.mjs",
     "test:search": "esbuild scripts/test-bridge-search.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-search-test.mjs && node /tmp/innertube-music-search-test.mjs",
     "test:suggestions": "esbuild scripts/test-search-suggestions.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-suggestions-test.mjs && node /tmp/innertube-music-suggestions-test.mjs",
     "test:stream": "esbuild scripts/test-stream.mjs --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/innertube-music-stream-test.mjs && node /tmp/innertube-music-stream-test.mjs"

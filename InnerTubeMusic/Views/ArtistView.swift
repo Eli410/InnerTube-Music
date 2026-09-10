@@ -3,6 +3,7 @@ import SwiftUI
 struct ArtistView: View {
     private enum SectionTab: String, CaseIterable, Identifiable {
         case popular = "Popular"
+        case allSongs = "All Songs"
         case albums = "Albums"
 
         var id: Self { self }
@@ -10,7 +11,6 @@ struct ArtistView: View {
 
     @EnvironmentObject private var youtube: YouTubeService
     @EnvironmentObject private var player: PlayerStore
-    @EnvironmentObject private var library: LibraryStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var detail: ArtistDetail?
@@ -38,7 +38,9 @@ struct ArtistView: View {
 
                         switch selectedTab {
                         case .popular:
-                            popularSongs(detail.popularSongs)
+                            songList(detail.popularSongs, title: "Popular Songs")
+                        case .allSongs:
+                            songList(detail.allSongs, title: "All Songs")
                         case .albums:
                             releases(detail.releaseGroups)
                         }
@@ -160,10 +162,10 @@ struct ArtistView: View {
     }
 
     @ViewBuilder
-    private func popularSongs(_ songs: [Track]) -> some View {
+    private func songList(_ songs: [Track], title: String) -> some View {
         if songs.isEmpty {
             ContentUnavailableView(
-                "No popular songs",
+                title == "All Songs" ? "No songs" : "No popular songs",
                 systemImage: "music.note.list",
                 description: Text("YouTube Music did not return songs for this artist.")
             )
@@ -172,7 +174,7 @@ struct ArtistView: View {
         } else {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Popular Songs").font(.title3.bold())
+                    Text(title).font(.title3.bold())
                     Spacer()
                     Button {
                         let shuffledSongs = songs.shuffled()
@@ -187,7 +189,7 @@ struct ArtistView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(.innerTubeAccent)
-                    .accessibilityLabel("Shuffle popular songs by \(displayName)")
+                    .accessibilityLabel("Shuffle \(title.lowercased()) by \(displayName)")
 
                     Button {
                         guard let first = songs.first else { return }
@@ -199,7 +201,7 @@ struct ArtistView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.innerTubeAccent)
-                    .accessibilityLabel("Play popular songs by \(displayName)")
+                    .accessibilityLabel("Play \(title.lowercased()) by \(displayName)")
                 }
 
                 LazyVStack(spacing: 0) {
@@ -211,10 +213,8 @@ struct ArtistView: View {
                                 .frame(width: 24, alignment: .trailing)
                                 .accessibilityHidden(true)
 
-                            TrackRow(track: track, isFavorite: library.contains(track)) {
-                                player.play(track)
-                            } favoriteAction: {
-                                library.toggle(track)
+                            TrackRow(track: track) {
+                                player.play(track, in: songs)
                             } queueAction: {
                                 player.addToQueue(track)
                             }

@@ -3,8 +3,10 @@ import SwiftUI
 struct MacHomeView: View {
     @EnvironmentObject private var history: ListeningHistoryStore
     @EnvironmentObject private var recommendations: HomeRecommendationsStore
+    @EnvironmentObject private var artistMixStore: ArtistMixStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: PlayerStore
+    @State private var launchingArtistIDs = Set<String>()
 
     let openDiscover: () -> Void
 
@@ -20,6 +22,10 @@ struct MacHomeView: View {
         history.recentRecords(limit: 10)
     }
 
+    private var artistProfiles: [ArtistListeningProfile] {
+        history.artistProfiles(favorites: library.favorites, limit: 8)
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 34) {
@@ -29,10 +35,12 @@ struct MacHomeView: View {
                     onboardingSection
                     favoriteStarters
                     recommendationsSection
+                    artistMixesSection
                 } else {
                     recommendationsSection
                     rotationSection
                     recentlyPlayedSection
+                    artistMixesSection
                 }
                 discoverySection
             }
@@ -43,9 +51,8 @@ struct MacHomeView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color.innerTubeBackground)
-        .navigationTitle("Home")
         .task(id: recommendationProfileID) {
-            await refreshRecommendations()
+            await refreshHome()
         }
     }
 
@@ -149,7 +156,7 @@ struct MacHomeView: View {
         VStack(alignment: .leading, spacing: 16) {
             MacSectionHeading(
                 title: "Your Rotation",
-                subtitle: "Recent choices rise quickly; longtime favorites fade unless you return to them."
+                subtitle: "Recent choices meet songs you have not heard lately; played tracks make room for others."
             )
 
             MacPanel(padding: 24) {
@@ -166,7 +173,7 @@ struct MacHomeView: View {
                                 .foregroundStyle(Color.innerTubeAccent)
                             Text("The songs that fit right now")
                                 .font(.title2.bold())
-                            Text("Balanced from recent choices and enduring favorites, with no permanent number one.")
+                            Text("Every play makes room for another recent pick or rediscovery.")
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -175,7 +182,7 @@ struct MacHomeView: View {
                             Button {
                                 play(
                                     rotationTracks,
-                                    preferenceContext: .homeGenerated
+                                    preferenceContext: .rotation
                                 )
                             } label: {
                                 Label("Play", systemImage: "play.fill")
@@ -188,7 +195,7 @@ struct MacHomeView: View {
                                 play(
                                     rotationTracks,
                                     shuffled: true,
-                                    preferenceContext: .homeGenerated
+                                    preferenceContext: .rotation
                                 )
                             } label: {
                                 Label("Shuffle", systemImage: "shuffle")
@@ -207,7 +214,7 @@ struct MacHomeView: View {
                                 play(
                                     rotationTracks,
                                     startingWith: record.track,
-                                    preferenceContext: .homeGenerated
+                                    preferenceContext: .rotation
                                 )
                             } label: {
                                 HStack(spacing: 10) {
@@ -273,7 +280,7 @@ struct MacHomeView: View {
                         .help("Refreshing recommendations")
                 } else if !rotationRecords.isEmpty || !library.favorites.isEmpty {
                     Button {
-                        Task { await refreshRecommendations(force: true) }
+                        Task { await refreshHome(force: true) }
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
@@ -314,7 +321,7 @@ struct MacHomeView: View {
                         }
                         Spacer()
                         Button("Try Again") {
-                            Task { await refreshRecommendations(force: true) }
+                            Task { await refreshHome(force: true) }
                         }
                     }
                 }
@@ -353,6 +360,36 @@ struct MacHomeView: View {
                     eyebrow: "OPTIONAL DISCOVERY",
                     preferenceContext: .homeGenerated
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var artistMixesSection: some View {
+        if !artistProfiles.isEmpty {
+            VStack(alignment: .leading, spacing: 16) {
+                MacSectionHeading(
+                    title: "Your Artist Mixes",
+                    subtitle: "Recent artists, saved favorites, and rediscoveries—each with a changing radio queue."
+                )
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 18) {
+                        ForEach(artistProfiles) { profile in
+                            MacArtistMixCard(
+                                profile: profile,
+                                catalogSongCount: artistMixStore.catalogSongCount(for: profile),
+                                isLoading: artistMixStore.isLoading(profile) ||
+                                    launchingArtistIDs.contains(profile.id),
+                                didFail: artistMixStore.didFail(profile)
+                            ) {
+                                startArtistMix(profile)
+                            }
+                            .frame(width: 178)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             }
         }
     }
@@ -424,15 +461,39 @@ struct MacHomeView: View {
 
     private var recommendationProfileID: String {
         let favoriteIDs = library.favorites.map(\.id).sorted().joined(separator: "|")
-        return "\(history.revision):\(favoriteIDs)"
+        return "\(history.tasteRevision):\(favoriteIDs)"
     }
 
-    private func refreshRecommendations(force: Bool = false) async {
-        await recommendations.refresh(
+    private func refreshHome(force: Bool = false) async {
+        let profiles = artistProfiles
+        async let recommendationRefresh: Void = recommendations.refresh(
             historyRecords: history.records,
             favorites: library.favorites,
             force: force
         )
+        async let artistRefresh: Void = artistMixStore.prepare(
+            profiles: profiles,
+            force: force
+        )
+        _ = await (recommendationRefresh, artistRefresh)
+    }
+
+    private func startArtistMix(_ profile: ArtistListeningProfile) {
+        guard launchingArtistIDs.insert(profile.id).inserted else { return }
+        Task { @MainActor in
+            defer { launchingArtistIDs.remove(profile.id) }
+            let queue = await artistMixStore.queue(
+                for: profile,
+                historyRecords: history.records,
+                familiarTracks: recommendations.automixTracks
+            )
+            guard let first = queue.first else { return }
+            player.play(
+                first,
+                in: queue,
+                preferenceContext: .homeGenerated
+            )
+        }
     }
 
     private func play(
@@ -454,5 +515,70 @@ struct MacHomeView: View {
             preferenceContext: preferenceContext,
             intentionalTrackID: selectedTrack?.id
         )
+    }
+}
+
+private struct MacArtistMixCard: View {
+    let profile: ArtistListeningProfile
+    let catalogSongCount: Int?
+    let isLoading: Bool
+    let didFail: Bool
+    let playAction: () -> Void
+
+    private var subtitle: String {
+        if isLoading, catalogSongCount == nil {
+            return "Preparing a fresh mix"
+        }
+        if let catalogSongCount, catalogSongCount > 0 {
+            return "\(catalogSongCount) artist songs • radio continues"
+        }
+        if didFail || catalogSongCount == 0 {
+            return "Starts from your music • radio continues"
+        }
+        let seedCount = profile.tracks.count
+        return "\(seedCount) \(seedCount == 1 ? "song" : "songs") ready • radio continues"
+    }
+
+    var body: some View {
+        Button(action: playAction) {
+            VStack(alignment: .leading, spacing: 11) {
+                ZStack(alignment: .bottomTrailing) {
+                    ArtworkView(url: profile.artwork, cornerRadius: 16)
+                        .frame(width: 178, height: 178)
+
+                    Group {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Color.innerTubeBackground)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.innerTubeBackground)
+                        }
+                    }
+                    .frame(width: 38, height: 38)
+                    .background(.white, in: Circle())
+                    .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                    .padding(10)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(profile.name) Mix")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(profile.name) mix, \(subtitle)")
+        .accessibilityHint(isLoading ? "The artist mix is loading" : "Plays this artist radio mix")
     }
 }

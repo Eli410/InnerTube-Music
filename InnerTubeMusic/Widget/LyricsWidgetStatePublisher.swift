@@ -7,6 +7,7 @@ final class LyricsWidgetStatePublisher {
     private struct ContentKey: Equatable {
         let phase: LyricsWidgetSnapshot.Phase
         let trackID: String?
+        let track: LyricsWidgetSnapshot.TrackMetadata?
         let isPlaying: Bool
         let isLoading: Bool
         let durationQuarterSeconds: Int
@@ -15,6 +16,7 @@ final class LyricsWidgetStatePublisher {
         init(snapshot: LyricsWidgetSnapshot) {
             phase = snapshot.phase
             trackID = snapshot.trackID
+            track = snapshot.track
             isPlaying = snapshot.isPlaying
             isLoading = snapshot.isLoading
             durationQuarterSeconds = Int((snapshot.duration * 4).rounded())
@@ -25,6 +27,7 @@ final class LyricsWidgetStatePublisher {
     private struct TimelineKey: Equatable {
         let phase: LyricsWidgetSnapshot.Phase
         let trackID: String?
+        let track: LyricsWidgetSnapshot.TrackMetadata?
         let isPlaying: Bool
         let hasKnownDuration: Bool
         let cues: [LyricsWidgetSnapshot.Cue]
@@ -32,6 +35,7 @@ final class LyricsWidgetStatePublisher {
         init(snapshot: LyricsWidgetSnapshot) {
             phase = snapshot.phase
             trackID = snapshot.trackID
+            track = snapshot.track
             isPlaying = snapshot.isPlaying
             hasKnownDuration = snapshot.duration > 0
             cues = snapshot.cues
@@ -217,6 +221,11 @@ final class LyricsWidgetStatePublisher {
         return LyricsWidgetSnapshot(
             phase: phase,
             trackID: track.id,
+            track: LyricsWidgetSnapshot.TrackMetadata(
+                title: track.title,
+                artist: track.artist,
+                artworkURL: track.artworkURL.isEmpty ? nil : track.artworkURL
+            ),
             isPlaying: isAdvancing,
             isLoading: player.isLoading,
             updatedAt: date,

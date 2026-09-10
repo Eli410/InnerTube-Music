@@ -6,12 +6,14 @@ struct ListeningRecord: Identifiable, Codable, Equatable {
     var preferenceScore: Double
     let firstListenedAt: Date
     var lastListenedAt: Date
+    var lastIntentionalListenedAt: Date?
+    var lastRotationListenedAt: Date?
 
     var id: String { track.id }
 
-    /// Passive continuation is still a listen, but it should not carry the
-    /// same taste signal as a song the listener deliberately chose.
-    var contributesToTasteProfile: Bool { preferenceScore >= 0.75 }
+    /// Passive continuation is still a listen, but only an explicit choice
+    /// establishes taste. Generated plays cannot accumulate into intent.
+    var contributesToTasteProfile: Bool { lastIntentionalListenedAt != nil }
 
     init(
         track: Track,
@@ -25,6 +27,28 @@ struct ListeningRecord: Identifiable, Codable, Equatable {
         self.preferenceScore = preferenceScore ?? Double(listenCount)
         self.firstListenedAt = firstListenedAt
         self.lastListenedAt = lastListenedAt
+        lastIntentionalListenedAt = self.preferenceScore >= 0.75
+            ? lastListenedAt
+            : nil
+        lastRotationListenedAt = nil
+    }
+
+    init(
+        track: Track,
+        listenCount: Int,
+        preferenceScore: Double,
+        firstListenedAt: Date,
+        lastListenedAt: Date,
+        lastIntentionalListenedAt: Date?,
+        lastRotationListenedAt: Date?
+    ) {
+        self.track = track
+        self.listenCount = listenCount
+        self.preferenceScore = preferenceScore
+        self.firstListenedAt = firstListenedAt
+        self.lastListenedAt = lastListenedAt
+        self.lastIntentionalListenedAt = lastIntentionalListenedAt
+        self.lastRotationListenedAt = lastRotationListenedAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -33,6 +57,8 @@ struct ListeningRecord: Identifiable, Codable, Equatable {
         case preferenceScore
         case firstListenedAt
         case lastListenedAt
+        case lastIntentionalListenedAt
+        case lastRotationListenedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +71,37 @@ struct ListeningRecord: Identifiable, Codable, Equatable {
         ) ?? Double(listenCount)
         firstListenedAt = try container.decode(Date.self, forKey: .firstListenedAt)
         lastListenedAt = try container.decode(Date.self, forKey: .lastListenedAt)
+        if container.contains(.lastIntentionalListenedAt) {
+            lastIntentionalListenedAt = try container.decodeIfPresent(
+                Date.self,
+                forKey: .lastIntentionalListenedAt
+            )
+        } else {
+            lastIntentionalListenedAt = preferenceScore >= 0.75 ? lastListenedAt : nil
+        }
+        lastRotationListenedAt = try container.decodeIfPresent(
+            Date.self,
+            forKey: .lastRotationListenedAt
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(track, forKey: .track)
+        try container.encode(listenCount, forKey: .listenCount)
+        try container.encode(preferenceScore, forKey: .preferenceScore)
+        try container.encode(firstListenedAt, forKey: .firstListenedAt)
+        try container.encode(lastListenedAt, forKey: .lastListenedAt)
+        if let lastIntentionalListenedAt {
+            try container.encode(lastIntentionalListenedAt, forKey: .lastIntentionalListenedAt)
+        } else {
+            try container.encodeNil(forKey: .lastIntentionalListenedAt)
+        }
+        if let lastRotationListenedAt {
+            try container.encode(lastRotationListenedAt, forKey: .lastRotationListenedAt)
+        } else {
+            try container.encodeNil(forKey: .lastRotationListenedAt)
+        }
     }
 }
 
@@ -54,6 +111,9 @@ struct ArtistListeningProfile: Identifiable, Equatable {
     let name: String
     let artworkURL: String
     let listenCount: Int
+    let affinity: Double
+    let lastIntentionalListenedAt: Date?
+    let favoriteRank: Int?
     let tracks: [Track]
 
     var artwork: URL? {
@@ -139,8 +199,11 @@ struct ListeningSessionTracker {
 
 @MainActor
 final class ListeningHistoryStore: ObservableObject {
+    nonisolated private static let rotationCooldownCount = 20
+
     @Published private(set) var records: [ListeningRecord] = []
     @Published private(set) var revision = 0
+    @Published private(set) var tasteRevision = 0
 
     private let defaults: UserDefaults
     private let storageKey: String
@@ -161,28 +224,42 @@ final class ListeningHistoryStore: ObservableObject {
     func recordListen(
         to track: Track,
         at date: Date = Date(),
-        preferenceWeight: Double = 1
+        preferenceWeight: Double = 1,
+        isIntentional: Bool? = nil,
+        isRotationPlayback: Bool = false
     ) {
         let normalizedPreferenceWeight = preferenceWeight.isFinite
             ? min(max(preferenceWeight, 0), 1)
             : 0
+        let recordsIntent = isIntentional ?? (normalizedPreferenceWeight >= 0.75)
         if let index = records.firstIndex(where: { $0.track.id == track.id }) {
             records[index].track = track
             records[index].listenCount += 1
             records[index].preferenceScore += normalizedPreferenceWeight
             records[index].lastListenedAt = date
+            if recordsIntent {
+                records[index].lastIntentionalListenedAt = date
+            }
+            if isRotationPlayback {
+                records[index].lastRotationListenedAt = date
+            }
         } else {
             records.append(ListeningRecord(
                 track: track,
                 listenCount: 1,
                 preferenceScore: normalizedPreferenceWeight,
                 firstListenedAt: date,
-                lastListenedAt: date
+                lastListenedAt: date,
+                lastIntentionalListenedAt: recordsIntent ? date : nil,
+                lastRotationListenedAt: isRotationPlayback ? date : nil
             ))
         }
 
         records.sort(by: Self.recentSort)
         revision &+= 1
+        if recordsIntent {
+            tasteRevision &+= 1
+        }
         persist()
     }
 
@@ -196,9 +273,9 @@ final class ListeningHistoryStore: ObservableObject {
         return Array(records.sorted(by: Self.recentSort).prefix(limit))
     }
 
-    /// A changing rotation rather than a lifetime leaderboard. Recent intent
-    /// is the strongest signal, while repeated listening is logarithmic and
-    /// fades with time so an old hit cannot permanently lock the list.
+    /// A consumption-based rotation rather than a lifetime leaderboard. Recent
+    /// intentional choices alternate with songs due for rediscovery, while the
+    /// last twenty distinct tracks consumed from this mix stay on cooldown.
     func rotationRecords(limit: Int = 20, now: Date = Date()) -> [ListeningRecord] {
         Self.rotationRecords(from: records, limit: limit, now: now)
     }
@@ -209,50 +286,44 @@ final class ListeningHistoryStore: ObservableObject {
         now: Date = Date()
     ) -> [ListeningRecord] {
         guard limit > 0 else { return [] }
-        let eligible = records.filter {
-            $0.contributesToTasteProfile && $0.preferenceScore.isFinite
-        }
+        _ = now
+        let eligible = records.filter(\.contributesToTasteProfile)
         guard !eligible.isEmpty else { return [] }
 
-        let maximumPreferenceScore = eligible.map(\.preferenceScore).max() ?? 1
-        let frequencyDenominator = log1p(max(maximumPreferenceScore, 1))
-        let ranked = eligible.sorted { left, right in
-            let leftScore = rotationScore(
-                for: left,
-                now: now,
-                frequencyDenominator: frequencyDenominator
-            )
-            let rightScore = rotationScore(
-                for: right,
-                now: now,
-                frequencyDenominator: frequencyDenominator
-            )
-            if leftScore != rightScore { return leftScore > rightScore }
-            if left.lastListenedAt != right.lastListenedAt {
-                return left.lastListenedAt > right.lastListenedAt
-            }
-            return left.track.id < right.track.id
+        let cooldownIDs = Set(eligible.compactMap { record -> ListeningRecord? in
+            record.lastRotationListenedAt == nil ? nil : record
+        }.sorted(by: rotationConsumptionSort).prefix(rotationCooldownCount).map(\.track.id))
+        let available = eligible.filter { !cooldownIDs.contains($0.track.id) }
+        let cooled = eligible.filter { cooldownIDs.contains($0.track.id) }.sorted {
+            let leftDate = $0.lastRotationListenedAt ?? .distantPast
+            let rightDate = $1.lastRotationListenedAt ?? .distantPast
+            if leftDate != rightDate { return leftDate < rightDate }
+            return $0.track.id < $1.track.id
         }
 
         var selected: [ListeningRecord] = []
-        var deferred: [ListeningRecord] = []
         var artistCounts: [String: Int] = [:]
-        for record in ranked {
-            let artistKey = primaryArtistKey(for: record.track)
-            if artistCounts[artistKey, default: 0] < 2 {
-                selected.append(record)
-                artistCounts[artistKey, default: 0] += 1
-            } else {
-                deferred.append(record)
-            }
-            if selected.count == limit { return selected }
+        appendDiversified(
+            balancedRotationOrder(available),
+            limit: limit,
+            selected: &selected,
+            artistCounts: &artistCounts
+        )
+        if selected.count < limit {
+            appendDiversified(
+                cooled,
+                limit: limit,
+                selected: &selected,
+                artistCounts: &artistCounts
+            )
         }
-
-        selected.append(contentsOf: deferred.prefix(limit - selected.count))
         return selected
     }
 
-    func artistProfiles(limit: Int = 8) -> [ArtistListeningProfile] {
+    func artistProfiles(
+        favorites: [Track] = [],
+        limit: Int = 8
+    ) -> [ArtistListeningProfile] {
         guard limit > 0 else { return [] }
 
         struct Builder {
@@ -260,14 +331,29 @@ final class ListeningHistoryStore: ObservableObject {
             var name: String
             var artworkURL: String
             var listenCount = 0
+            var affinity = 0.0
+            var lastIntentionalListenedAt: Date?
+            var favoriteRank: Int?
             var trackRecords: [ListeningRecord] = []
+            var favoriteTracks: [(rank: Int, track: Track)] = []
         }
 
         let recordIdentities = records.filter(\.contributesToTasteProfile).map { record in
             (record, Self.artistIdentities(for: record.track))
         }
+        let favoriteIdentities = favorites.enumerated().map { rank, track in
+            (rank, track, Self.artistIdentities(for: track))
+        }
         var stableArtistIDsByNameKey: [String: Set<String>] = [:]
         for (_, identities) in recordIdentities {
+            for identity in identities {
+                guard let artistID = identity.artistID else { continue }
+                let nameKey = Self.normalizedArtistKey(identity.name)
+                guard !nameKey.isEmpty else { continue }
+                stableArtistIDsByNameKey[nameKey, default: []].insert(artistID)
+            }
+        }
+        for (_, _, identities) in favoriteIdentities {
             for identity in identities {
                 guard let artistID = identity.artistID else { continue }
                 let nameKey = Self.normalizedArtistKey(identity.name)
@@ -301,6 +387,14 @@ final class ListeningHistoryStore: ObservableObject {
                         : identity.artworkURL
                 )
                 builder.listenCount += record.listenCount
+                if record.preferenceScore.isFinite {
+                    builder.affinity += max(record.preferenceScore, 0)
+                }
+                if let intentionalDate = record.lastIntentionalListenedAt,
+                   builder.lastIntentionalListenedAt == nil ||
+                    intentionalDate > builder.lastIntentionalListenedAt! {
+                    builder.lastIntentionalListenedAt = intentionalDate
+                }
                 builder.trackRecords.append(record)
                 if builder.artworkURL.isEmpty {
                     builder.artworkURL = record.track.artworkURL
@@ -309,24 +403,113 @@ final class ListeningHistoryStore: ObservableObject {
             }
         }
 
+        for (favoriteRank, track, identities) in favoriteIdentities {
+            var seenArtistKeys = Set<String>()
+            for identity in identities {
+                let nameKey = Self.normalizedArtistKey(identity.name)
+                let inferredArtistID: String?
+                if identity.artistID == nil,
+                   let matchingIDs = stableArtistIDsByNameKey[nameKey],
+                   matchingIDs.count == 1 {
+                    inferredArtistID = matchingIDs.first
+                } else {
+                    inferredArtistID = nil
+                }
+                let artistID = identity.artistID ?? inferredArtistID
+                let key = artistID.map { "id:\($0)" } ?? identity.key
+                guard seenArtistKeys.insert(key).inserted else { continue }
+
+                var builder = builders[key] ?? Builder(
+                    artistID: artistID,
+                    name: identity.name,
+                    artworkURL: identity.artworkURL.isEmpty
+                        ? track.artworkURL
+                        : identity.artworkURL
+                )
+                if builder.favoriteRank == nil || favoriteRank < builder.favoriteRank! {
+                    builder.favoriteRank = favoriteRank
+                }
+                builder.favoriteTracks.append((favoriteRank, track))
+                if builder.artworkURL.isEmpty {
+                    builder.artworkURL = track.artworkURL
+                }
+                builders[key] = builder
+            }
+        }
+
         let profiles = builders.map { key, builder in
-            ArtistListeningProfile(
+            var seenTrackIDs = Set<String>()
+            let orderedTracks = builder.trackRecords
+                .sorted(by: Self.topSort)
+                .map(\.track) + builder.favoriteTracks
+                .sorted { left, right in
+                    if left.rank != right.rank { return left.rank < right.rank }
+                    return left.track.id < right.track.id
+                }
+                .map(\.track)
+            return ArtistListeningProfile(
                 id: key,
                 artistID: builder.artistID,
                 name: builder.name,
                 artworkURL: builder.artworkURL,
                 listenCount: builder.listenCount,
-                tracks: builder.trackRecords
-                    .sorted(by: Self.topSort)
-                    .map(\.track)
+                affinity: builder.affinity + (builder.favoriteRank == nil ? 0 : 1),
+                lastIntentionalListenedAt: builder.lastIntentionalListenedAt,
+                favoriteRank: builder.favoriteRank,
+                tracks: orderedTracks.filter { seenTrackIDs.insert($0.id).inserted }
             )
         }
-        return Array(profiles.sorted { left, right in
-            if left.listenCount != right.listenCount {
-                return left.listenCount > right.listenCount
+
+        let recent = profiles.filter { $0.lastIntentionalListenedAt != nil }.sorted {
+            if $0.lastIntentionalListenedAt != $1.lastIntentionalListenedAt {
+                return ($0.lastIntentionalListenedAt ?? .distantPast) >
+                    ($1.lastIntentionalListenedAt ?? .distantPast)
             }
-            return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
-        }.prefix(limit))
+            return Self.artistProfileTieBreak($0, $1)
+        }
+        let saved = profiles.filter { $0.favoriteRank != nil }.sorted {
+            if $0.favoriteRank != $1.favoriteRank {
+                return ($0.favoriteRank ?? .max) < ($1.favoriteRank ?? .max)
+            }
+            return Self.artistProfileTieBreak($0, $1)
+        }
+        let affinity = profiles.sorted {
+            if abs($0.affinity - $1.affinity) > 0.000_000_1 {
+                return $0.affinity > $1.affinity
+            }
+            return Self.artistProfileTieBreak($0, $1)
+        }
+        let rediscovery = profiles.filter { $0.lastIntentionalListenedAt != nil }.sorted {
+            if $0.lastIntentionalListenedAt != $1.lastIntentionalListenedAt {
+                return ($0.lastIntentionalListenedAt ?? .distantFuture) <
+                    ($1.lastIntentionalListenedAt ?? .distantFuture)
+            }
+            return Self.artistProfileTieBreak($0, $1)
+        }
+
+        var selected: [ArtistListeningProfile] = []
+        var seenArtistIDs = Set<String>()
+        func appendUnique(
+            from candidates: [ArtistListeningProfile],
+            count: Int
+        ) {
+            var appended = 0
+            for profile in candidates where selected.count < limit && appended < count {
+                guard seenArtistIDs.insert(profile.id).inserted else { continue }
+                selected.append(profile)
+                appended += 1
+            }
+        }
+
+        appendUnique(from: recent, count: 3)
+        appendUnique(from: saved, count: 2)
+        appendUnique(from: affinity, count: 2)
+        appendUnique(from: rediscovery, count: 1)
+        appendUnique(
+            from: recent + saved + affinity + rediscovery + profiles.sorted(by: Self.artistProfileTieBreak),
+            count: limit - selected.count
+        )
+        return selected
     }
 
     func weightedProfileTracks(maximumRecordCount: Int = 20) -> [Track] {
@@ -399,18 +582,93 @@ final class ListeningHistoryStore: ObservableObject {
         return nameKey.isEmpty ? identity.key : nameKey
     }
 
-    nonisolated private static func rotationScore(
-        for record: ListeningRecord,
-        now: Date,
-        frequencyDenominator: Double
-    ) -> Double {
-        let age = max(now.timeIntervalSince(record.lastListenedAt), 0)
-        let ageInDays = age / (24 * 60 * 60)
-        let recency = pow(0.5, ageInDays / 30)
-        let frequency = frequencyDenominator > 0
-            ? log1p(max(record.preferenceScore, 0)) / frequencyDenominator
-            : 0
-        return recency * 0.72 + frequency * 0.28
+    nonisolated private static func artistProfileTieBreak(
+        _ left: ArtistListeningProfile,
+        _ right: ArtistListeningProfile
+    ) -> Bool {
+        if left.lastIntentionalListenedAt != right.lastIntentionalListenedAt {
+            return (left.lastIntentionalListenedAt ?? .distantPast) >
+                (right.lastIntentionalListenedAt ?? .distantPast)
+        }
+        if left.listenCount != right.listenCount {
+            return left.listenCount > right.listenCount
+        }
+        let comparison = left.name.localizedCaseInsensitiveCompare(right.name)
+        if comparison != .orderedSame { return comparison == .orderedAscending }
+        return left.id < right.id
+    }
+
+    nonisolated private static func balancedRotationOrder(
+        _ records: [ListeningRecord]
+    ) -> [ListeningRecord] {
+        let recent = records.sorted { left, right in
+            let leftDate = left.lastIntentionalListenedAt ?? .distantPast
+            let rightDate = right.lastIntentionalListenedAt ?? .distantPast
+            if leftDate != rightDate { return leftDate > rightDate }
+            return left.track.id < right.track.id
+        }
+        let rediscovery = records.sorted { left, right in
+            if left.lastListenedAt != right.lastListenedAt {
+                return left.lastListenedAt < right.lastListenedAt
+            }
+            return left.track.id < right.track.id
+        }
+
+        var ordered: [ListeningRecord] = []
+        var seenIDs = Set<String>()
+        var recentIndex = 0
+        var rediscoveryIndex = 0
+        while ordered.count < records.count {
+            if recent.indices.contains(recentIndex) {
+                let record = recent[recentIndex]
+                recentIndex += 1
+                if seenIDs.insert(record.track.id).inserted {
+                    ordered.append(record)
+                }
+            }
+            if rediscovery.indices.contains(rediscoveryIndex) {
+                let record = rediscovery[rediscoveryIndex]
+                rediscoveryIndex += 1
+                if seenIDs.insert(record.track.id).inserted {
+                    ordered.append(record)
+                }
+            }
+        }
+        return ordered
+    }
+
+    nonisolated private static func appendDiversified(
+        _ records: [ListeningRecord],
+        limit: Int,
+        selected: inout [ListeningRecord],
+        artistCounts: inout [String: Int]
+    ) {
+        guard selected.count < limit else { return }
+        var deferred: [ListeningRecord] = []
+        for record in records where selected.count < limit {
+            let artistKey = primaryArtistKey(for: record.track)
+            if artistCounts[artistKey, default: 0] < 2 {
+                selected.append(record)
+                artistCounts[artistKey, default: 0] += 1
+            } else {
+                deferred.append(record)
+            }
+        }
+        for record in deferred where selected.count < limit {
+            let artistKey = primaryArtistKey(for: record.track)
+            selected.append(record)
+            artistCounts[artistKey, default: 0] += 1
+        }
+    }
+
+    nonisolated private static func rotationConsumptionSort(
+        _ left: ListeningRecord,
+        _ right: ListeningRecord
+    ) -> Bool {
+        let leftDate = left.lastRotationListenedAt ?? .distantPast
+        let rightDate = right.lastRotationListenedAt ?? .distantPast
+        if leftDate != rightDate { return leftDate > rightDate }
+        return left.track.id < right.track.id
     }
 
     private static func topSort(_ left: ListeningRecord, _ right: ListeningRecord) -> Bool {

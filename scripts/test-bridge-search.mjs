@@ -7,11 +7,20 @@ import {
   playlistPageMetadata,
   playlistSummaries,
   relevantArtistSummaries,
+  searchTracksInSourceOrder,
+  topSearchTrackItems,
   trackMetadata
 } from '../WebBridge/metadata.js';
 import { normalizeSearchSuggestions } from '../WebBridge/search-suggestions.js';
 
-const query = process.argv.slice(2).join(' ') || 'Taylor Swift';
+const defaultQuery = 'Taylor Swift';
+const query = process.argv.slice(2).join(' ') || defaultQuery;
+const normalizedQuery = query
+  .normalize('NFKC')
+  .replace(/[\u2018\u2019]/g, "'")
+  .trim()
+  .toLowerCase();
+const expectedVideoID = normalizedQuery === "chippin' in" ? 'Igq3d6XA75Y' : undefined;
 const requests = [];
 
 const videoMetadata = trackMetadata({
@@ -75,13 +84,14 @@ if (!suggestions.length || new Set(suggestions.map(value => value.toLowerCase())
   throw new Error(`Search returned no usable suggestions: ${JSON.stringify(suggestions)}`);
 }
 
-const [songPage, artistPage, playlistPage] = await Promise.all([
+const [topPage, songPage, artistPage, playlistPage] = await Promise.all([
+  youtube.music.search(query, { type: 'all' }),
   youtube.music.search(query, { type: 'song' }),
   youtube.music.search(query, { type: 'artist' }),
   youtube.music.search(query, { type: 'playlist' })
 ]);
 const searchRequests = requests.filter(request => request.url.includes('/youtubei/v1/search'));
-if (searchRequests.length !== 3 || searchRequests.some(request =>
+if (searchRequests.length !== 4 || searchRequests.some(request =>
   !request.contentType?.startsWith('application/json') || !request.bodyBytes
 )) {
   throw new Error(`Invalid bridged search requests: ${JSON.stringify(searchRequests)}`);
@@ -89,9 +99,22 @@ if (searchRequests.length !== 3 || searchRequests.some(request =>
 
 const songs = songPage.songs?.contents || [];
 if (!songs.length) throw new Error('Search returned no songs.');
-const tracks = songs.map(trackMetadata);
-if (tracks.some(track => !track.artist || track.artist === 'Unknown Artist')) {
-  throw new Error(`Search returned missing artist metadata: ${JSON.stringify(tracks.slice(0, 5))}`);
+const topTrackItems = topSearchTrackItems(topPage, 8);
+if (!topTrackItems.length) throw new Error('Search returned no playable top results.');
+const tracks = searchTracksInSourceOrder([...songs, ...topTrackItems]);
+const tracksWithMissingArtists = tracks.filter(
+  track => !track.artist || track.artist === 'Unknown Artist'
+);
+if (tracksWithMissingArtists.length) {
+  throw new Error(
+    `Search returned missing artist metadata: ${JSON.stringify(tracksWithMissingArtists.slice(0, 5))}`
+  );
+}
+if (!topTrackItems.every(item => tracks.some(track => track.id === item.id))) {
+  throw new Error('Top search results were not merged into playable tracks.');
+}
+if (expectedVideoID && !tracks.some(track => track.id === expectedVideoID)) {
+  throw new Error(`Expected YouTube Music video was omitted: ${expectedVideoID}`);
 }
 const artists = artistSummaries(artistPage.artists?.contents || []);
 if (!artists.length || !artists[0].id.startsWith('UC') || !artists[0].name) {
@@ -103,7 +126,8 @@ const displayedArtists = relevantArtistSummaries(
   3,
   tracks
 );
-if (!displayedArtists.length || !displayedArtists[0].id.startsWith('UC')) {
+if (displayedArtists.some(artist => !artist.id.startsWith('UC')) ||
+    (query === defaultQuery && !displayedArtists.length)) {
   throw new Error(`Search returned no relevant artist entities: ${JSON.stringify({
     displayedArtists,
     artistCandidates: artists.slice(0, 10),
@@ -117,13 +141,14 @@ if (!playlists.length ||
   throw new Error(`Search returned no usable playlist entities: ${JSON.stringify(playlists.slice(0, 5))}`);
 }
 
-const firstArtistPage = await youtube.music.getArtist(displayedArtists[0].id);
+const firstArtist = displayedArtists[0] || artists[0];
+const firstArtistPage = await youtube.music.getArtist(firstArtist.id);
 const openedArtist = artistPageSummary(
   firstArtistPage,
-  displayedArtists[0].id,
-  displayedArtists[0].name,
-  displayedArtists[0].artworkURL,
-  displayedArtists[0].subtitle
+  firstArtist.id,
+  firstArtist.name,
+  firstArtist.artworkURL,
+  firstArtist.subtitle
 );
 if (!openedArtist.id || !openedArtist.name) {
   throw new Error(`Relevant artist result did not open a usable page: ${JSON.stringify(openedArtist)}`);
@@ -174,13 +199,13 @@ if (!suggestionRequest?.contentType?.startsWith('application/json') || !suggesti
 console.log(JSON.stringify({
   query,
   suggestions,
-  trackCount: songs.length,
+  trackCount: tracks.length,
   artistCandidateCount: artists.length,
   displayedArtistCount: displayedArtists.length,
   playlistCount: playlists.length,
   requests: [suggestionRequest, ...searchRequests],
   firstTrack: tracks[0],
-  firstArtist: displayedArtists[0],
+  firstArtist,
   firstPlaylist: playlists[0],
   openedArtist,
   openedPlaylist: {

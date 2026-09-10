@@ -54,6 +54,8 @@ enum AudioQualityPreference: String, CaseIterable, Identifiable, Hashable {
 final class AppSettingsStore: ObservableObject {
     private enum Key {
         static let audioQuality = "com.eli.innertubemusic.settings.audioQuality"
+        static let volumeNormalizationEnabled =
+            "com.eli.innertubemusic.settings.volumeNormalizationEnabled"
         static let automixEnabled = "com.eli.innertubemusic.settings.automixEnabled"
         static let hapticsEnabled = "com.eli.innertubemusic.settings.hapticsEnabled"
         static let discordPresenceEnabled = "com.eli.innertubemusic.settings.discordPresenceEnabled"
@@ -65,6 +67,16 @@ final class AppSettingsStore: ObservableObject {
         didSet {
             guard audioQuality != oldValue else { return }
             defaults.set(audioQuality.rawValue, forKey: Key.audioQuality)
+        }
+    }
+
+    @Published var volumeNormalizationEnabled: Bool {
+        didSet {
+            guard volumeNormalizationEnabled != oldValue else { return }
+            defaults.set(
+                volumeNormalizationEnabled,
+                forKey: Key.volumeNormalizationEnabled
+            )
         }
     }
 
@@ -110,6 +122,8 @@ final class AppSettingsStore: ObservableObject {
         self.defaults = defaults
         audioQuality = defaults.string(forKey: Key.audioQuality)
             .flatMap(AudioQualityPreference.init(rawValue:)) ?? .automatic
+        volumeNormalizationEnabled = defaults
+            .object(forKey: Key.volumeNormalizationEnabled) as? Bool ?? true
         automixEnabled = defaults.object(forKey: Key.automixEnabled) as? Bool ?? true
         hapticsEnabled = defaults.object(forKey: Key.hapticsEnabled) as? Bool ?? true
         discordPresenceEnabled =

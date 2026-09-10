@@ -96,7 +96,7 @@ final class ListeningSessionTrackerTests: XCTestCase {
 
 @MainActor
 final class ListeningHistoryStoreTests: XCTestCase {
-    func testListeningRecordUsesPreferenceScoreToIdentifyTasteSignals() {
+    func testListeningRecordMigratesExistingPreferenceIntoExplicitTasteSignal() {
         let date = Date(timeIntervalSince1970: 1_000)
         let passive = ListeningRecord(
             track: track("passive", title: "Passive", artistID: "artist"),
@@ -121,6 +121,8 @@ final class ListeningHistoryStoreTests: XCTestCase {
 
         XCTAssertFalse(passive.contributesToTasteProfile)
         XCTAssertTrue(intentional.contributesToTasteProfile)
+        XCTAssertNil(passive.lastIntentionalListenedAt)
+        XCTAssertEqual(intentional.lastIntentionalListenedAt, date)
         XCTAssertEqual(legacyDefault.preferenceScore, 3)
         XCTAssertTrue(legacyDefault.contributesToTasteProfile)
     }
@@ -166,7 +168,40 @@ final class ListeningHistoryStoreTests: XCTestCase {
         let reloaded = ListeningHistoryStore(defaults: defaults, storageKey: key)
         XCTAssertEqual(reloaded.records.first?.listenCount, 2)
         XCTAssertEqual(reloaded.records.first?.preferenceScore ?? 0, 1.2, accuracy: 0.001)
+        XCTAssertEqual(
+            reloaded.records.first?.lastIntentionalListenedAt,
+            Date(timeIntervalSince1970: 100)
+        )
         XCTAssertTrue(reloaded.records.first?.contributesToTasteProfile == true)
+    }
+
+    func testRepeatedPassivePlaysNeverEstablishTaste() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        let song = track("passive", title: "Passive", artistID: "artist")
+
+        for offset in 0..<10 {
+            store.recordListen(
+                to: song,
+                at: Date(timeIntervalSince1970: Double(offset)),
+                preferenceWeight: 0.2,
+                isIntentional: false
+            )
+        }
+
+        XCTAssertEqual(store.records.first?.listenCount, 10)
+        XCTAssertEqual(store.records.first?.preferenceScore ?? 0, 2, accuracy: 0.001)
+        XCTAssertNil(store.records.first?.lastIntentionalListenedAt)
+        XCTAssertFalse(store.records.first?.contributesToTasteProfile == true)
+        XCTAssertTrue(store.rotationRecords().isEmpty)
+        XCTAssertEqual(store.tasteRevision, 0)
+
+        let reloaded = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        XCTAssertNil(reloaded.records.first?.lastIntentionalListenedAt)
+        XCTAssertFalse(reloaded.records.first?.contributesToTasteProfile == true)
+        XCTAssertTrue(reloaded.rotationRecords().isEmpty)
     }
 
     func testLegacyHistoryWithoutPreferenceScoreMigratesFromListenCount() throws {
@@ -193,6 +228,8 @@ final class ListeningHistoryStoreTests: XCTestCase {
 
         XCTAssertEqual(store.records.first?.listenCount, 7)
         XCTAssertEqual(store.records.first?.preferenceScore, 7)
+        XCTAssertEqual(store.records.first?.lastIntentionalListenedAt, legacy.lastListenedAt)
+        XCTAssertNil(store.records.first?.lastRotationListenedAt)
         XCTAssertTrue(store.records.first?.contributesToTasteProfile == true)
     }
 
@@ -216,30 +253,130 @@ final class ListeningHistoryStoreTests: XCTestCase {
         XCTAssertEqual(top.dropFirst().first?.track.id, "song-24")
     }
 
-    func testRotationTimeDecayLetsRecentIntentOutrankAnOldLifetimeHit() {
+    func testRotationAlternatesRecentIntentWithLongestUnheardWithoutUsingPlayCount() {
         let now = Date(timeIntervalSince1970: 20_000_000)
-        let oldHit = ListeningRecord(
-            track: track("old-hit", title: "Old Hit", artistID: "old-artist"),
-            listenCount: 100,
-            preferenceScore: 100,
-            firstListenedAt: now.addingTimeInterval(-365 * 24 * 60 * 60),
-            lastListenedAt: now.addingTimeInterval(-180 * 24 * 60 * 60)
-        )
-        let recentChoice = ListeningRecord(
-            track: track("recent", title: "Recent", artistID: "recent-artist"),
-            listenCount: 1,
-            preferenceScore: 1,
-            firstListenedAt: now.addingTimeInterval(-60),
-            lastListenedAt: now.addingTimeInterval(-60)
-        )
+        let records = [
+            rotationRecord("recent-new", order: 4, listenCount: 1, now: now),
+            rotationRecord("recent-next", order: 3, listenCount: 2, now: now),
+            rotationRecord("rediscovery-next", order: 2, listenCount: 500, now: now),
+            rotationRecord("rediscovery-old", order: 1, listenCount: 10_000, now: now)
+        ]
 
         let rotation = ListeningHistoryStore.rotationRecords(
-            from: [oldHit, recentChoice],
-            limit: 2,
+            from: records,
+            limit: 4,
             now: now
         )
 
-        XCTAssertEqual(rotation.map(\.track.id), [recentChoice.track.id, oldHit.track.id])
+        XCTAssertEqual(
+            rotation.map(\.track.id),
+            ["recent-new", "rediscovery-old", "recent-next", "rediscovery-next"]
+        )
+    }
+
+    func testQualifiedRotationPlayReplacesTrackWhenAnAlternativeExists() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        for index in 0..<21 {
+            store.recordListen(
+                to: track("song-\(index)", title: "Song \(index)", artistID: "artist-\(index)"),
+                at: Date(timeIntervalSince1970: Double(index))
+            )
+        }
+        let initial = store.rotationRecords(limit: 20)
+        let consumed = initial[0].track
+
+        store.recordListen(
+            to: consumed,
+            at: Date(timeIntervalSince1970: 100),
+            preferenceWeight: 0,
+            isIntentional: false,
+            isRotationPlayback: true
+        )
+        let replacement = store.rotationRecords(limit: 20)
+
+        XCTAssertEqual(replacement.count, 20)
+        XCTAssertFalse(replacement.contains { $0.track.id == consumed.id })
+        XCTAssertEqual(Set(replacement.map(\.track.id)).count, 20)
+    }
+
+    func testTwentyConsumedTracksProduceDisjointNextCohortWhenHistoryAllows() {
+        let now = Date(timeIntervalSince1970: 20_000_000)
+        var records = (0..<40).map {
+            rotationRecord("song-\($0)", order: $0, now: now)
+        }
+        let initial = ListeningHistoryStore.rotationRecords(from: records, limit: 20, now: now)
+        let initialIDs = Set(initial.map(\.track.id))
+        for (offset, initialRecord) in initial.enumerated() {
+            let index = records.firstIndex { $0.track.id == initialRecord.track.id }!
+            records[index].lastRotationListenedAt = now.addingTimeInterval(Double(offset))
+            records[index].lastListenedAt = now.addingTimeInterval(Double(offset))
+        }
+
+        let next = ListeningHistoryStore.rotationRecords(from: records, limit: 20, now: now)
+
+        XCTAssertEqual(next.count, 20)
+        XCTAssertTrue(initialIDs.isDisjoint(with: Set(next.map(\.track.id))))
+    }
+
+    func testSmallHistoryUsesMaximumPossibleTurnoverThenOldestCooldownFallback() {
+        let now = Date(timeIntervalSince1970: 20_000_000)
+        var records = (0..<25).map {
+            rotationRecord("song-\($0)", order: $0, now: now)
+        }
+        let initial = ListeningHistoryStore.rotationRecords(from: records, limit: 20, now: now)
+        let initialIDs = Set(initial.map(\.track.id))
+        for (offset, initialRecord) in initial.enumerated() {
+            let index = records.firstIndex { $0.track.id == initialRecord.track.id }!
+            records[index].lastRotationListenedAt = now.addingTimeInterval(Double(offset))
+        }
+
+        let next = ListeningHistoryStore.rotationRecords(from: records, limit: 20, now: now)
+        let replacementIDs = Set(next.map(\.track.id)).subtracting(initialIDs)
+
+        XCTAssertEqual(next.count, 20)
+        XCTAssertEqual(replacementIDs.count, 5)
+        XCTAssertEqual(Set(next.map(\.track.id)).count, 20)
+    }
+
+    func testTwentyFirstDistinctConsumptionReleasesOldestCooledTrack() {
+        let now = Date(timeIntervalSince1970: 20_000_000)
+        let records = (0..<30).map { index -> ListeningRecord in
+            var record = rotationRecord("song-\(index)", order: index, now: now)
+            if index < 21 {
+                record.lastRotationListenedAt = now.addingTimeInterval(Double(index))
+            }
+            return record
+        }
+
+        let rotation = ListeningHistoryStore.rotationRecords(from: records, limit: 10, now: now)
+        let rotationIDs = Set(rotation.map(\.track.id))
+
+        XCTAssertTrue(rotationIDs.contains("song-0"))
+        XCTAssertTrue(Set((1...20).map { "song-\($0)" }).isDisjoint(with: rotationIDs))
+    }
+
+    func testDirectRotationSelectionRecordsIntentAndConsumptionTogether() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        let date = Date(timeIntervalSince1970: 500)
+
+        store.recordListen(
+            to: track("selected", title: "Selected", artistID: "artist"),
+            at: date,
+            preferenceWeight: 1,
+            isIntentional: true,
+            isRotationPlayback: true
+        )
+
+        XCTAssertEqual(store.records.first?.lastIntentionalListenedAt, date)
+        XCTAssertEqual(store.records.first?.lastRotationListenedAt, date)
+        XCTAssertTrue(store.records.first?.contributesToTasteProfile == true)
+        XCTAssertEqual(store.tasteRevision, 1)
     }
 
     func testRotationLimitsAnArtistToTwoTracksWhenDiverseChoicesExist() {
@@ -316,6 +453,24 @@ final class ListeningHistoryStoreTests: XCTestCase {
         XCTAssertEqual(profiles.first { $0.id == "id:UC-two" }?.listenCount, 2)
     }
 
+    private func rotationRecord(
+        _ id: String,
+        order: Int,
+        listenCount: Int = 1,
+        now: Date
+    ) -> ListeningRecord {
+        let date = now.addingTimeInterval(Double(order - 100) * 60)
+        return ListeningRecord(
+            track: track(id, title: id, artistID: "artist-\(id)"),
+            listenCount: listenCount,
+            preferenceScore: Double(listenCount),
+            firstListenedAt: date,
+            lastListenedAt: date,
+            lastIntentionalListenedAt: date,
+            lastRotationListenedAt: nil
+        )
+    }
+
     func testArtistProfilesMergeLegacyNameOnlyTracksIntoOneStableArtistID() {
         let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -379,6 +534,121 @@ final class ListeningHistoryStoreTests: XCTestCase {
         )
     }
 
+    func testArtistProfilesUseBalancedRecentSavedAffinityAndRediscoverySlots() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+
+        for index in 0..<10 {
+            store.recordListen(
+                to: track(
+                    "song-\(index)",
+                    title: "Song \(index)",
+                    artistID: "artist-\(index)",
+                    artistName: "Artist \(index)"
+                ),
+                at: Date(timeIntervalSince1970: Double(200 + index))
+            )
+        }
+        for repeatIndex in 0..<20 {
+            store.recordListen(
+                to: track(
+                    "song-0",
+                    title: "Song 0",
+                    artistID: "artist-0",
+                    artistName: "Artist 0"
+                ),
+                at: Date(timeIntervalSince1970: Double(300 + repeatIndex))
+            )
+        }
+        // Restore Artist 0 as an old but high-affinity signal.
+        store.recordListen(
+            to: track(
+                "song-0",
+                title: "Song 0",
+                artistID: "artist-0",
+                artistName: "Artist 0"
+            ),
+            at: Date(timeIntervalSince1970: 100)
+        )
+        let favorites = [
+            track("saved-a", title: "Saved A", artistID: "saved-a", artistName: "Saved A"),
+            track("saved-b", title: "Saved B", artistID: "saved-b", artistName: "Saved B")
+        ]
+
+        XCTAssertEqual(
+            store.artistProfiles(favorites: favorites).map(\.id),
+            [
+                "id:artist-9", "id:artist-8", "id:artist-7",
+                "id:saved-a", "id:saved-b",
+                "id:artist-0", "id:artist-6", "id:artist-1"
+            ]
+        )
+    }
+
+    func testNewIntentionalArtistEntersShelfDespiteLifetimeLeaders() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+
+        for artistIndex in 0..<9 {
+            for playIndex in 0..<5 {
+                store.recordListen(
+                    to: track(
+                        "old-\(artistIndex)",
+                        title: "Old \(artistIndex)",
+                        artistID: "old-\(artistIndex)"
+                    ),
+                    at: Date(timeIntervalSince1970: Double(artistIndex * 10 + playIndex))
+                )
+            }
+        }
+        store.recordListen(
+            to: track("new", title: "New", artistID: "new-artist"),
+            at: Date(timeIntervalSince1970: 10_000)
+        )
+
+        let profiles = store.artistProfiles()
+        XCTAssertEqual(profiles.first?.id, "id:new-artist")
+        XCTAssertTrue(profiles.contains { $0.id == "id:new-artist" })
+        XCTAssertEqual(profiles.count, 8)
+    }
+
+    func testSavedArtistCanEnterShelfWithoutListeningHistory() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        let favorite = track(
+            "favorite",
+            title: "Favorite",
+            artistID: "saved-artist",
+            artistName: "Saved Artist"
+        )
+
+        let profile = try! XCTUnwrap(store.artistProfiles(favorites: [favorite]).first)
+        XCTAssertEqual(profile.id, "id:saved-artist")
+        XCTAssertEqual(profile.favoriteRank, 0)
+        XCTAssertEqual(profile.listenCount, 0)
+        XCTAssertEqual(profile.tracks, [favorite])
+    }
+
+    func testPassiveArtistDoesNotEnterArtistMixShelf() {
+        let suiteName = "ListeningHistoryStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ListeningHistoryStore(defaults: defaults, storageKey: "history")
+        store.recordListen(
+            to: track("passive", title: "Passive", artistID: "passive-artist"),
+            preferenceWeight: 0,
+            isIntentional: false
+        )
+
+        XCTAssertTrue(store.artistProfiles().isEmpty)
+    }
+
     private func track(
         _ id: String,
         title: String,
@@ -394,6 +664,232 @@ final class ListeningHistoryStoreTests: XCTestCase {
             artistIDs: [artistID],
             artistCredits: [TrackArtistCredit(id: artistID, name: artistName, artworkURL: nil)]
         )
+    }
+}
+
+@MainActor
+final class ArtistMixStoreTests: XCTestCase {
+    func testQueuePrioritizesUnplayedThenLeastRecentlyPlayedSongs() {
+        let tracks = (0..<4).map { track("song-\($0)") }
+        let profile = profile(seed: tracks[0])
+        let history = [
+            record(tracks[0], lastListenedAt: Date(timeIntervalSince1970: 200)),
+            record(tracks[1], lastListenedAt: Date(timeIntervalSince1970: 100))
+        ]
+
+        let queue = ArtistMixQueueBuilder.makeQueue(
+            profile: profile,
+            catalogTracks: tracks,
+            familiarTracks: [],
+            historyRecords: history,
+            recentExposureIDs: []
+        )
+
+        XCTAssertEqual(queue.map(\.id), ["song-2", "song-3", "song-1", "song-0"])
+    }
+
+    func testConsecutiveLaunchesRotateTheOpeningCohort() {
+        let tracks = (0..<8).map { track("song-\($0)") }
+        let profile = profile(seed: tracks[0])
+        let first = ArtistMixQueueBuilder.makeQueue(
+            profile: profile,
+            catalogTracks: tracks,
+            familiarTracks: [],
+            historyRecords: [],
+            recentExposureIDs: []
+        )
+        let exposure = ArtistMixQueueBuilder.recordingExposure(first, in: [])
+        let second = ArtistMixQueueBuilder.makeQueue(
+            profile: profile,
+            catalogTracks: tracks,
+            familiarTracks: [],
+            historyRecords: [],
+            recentExposureIDs: exposure
+        )
+
+        XCTAssertEqual(first.map(\.id), ["song-0", "song-1", "song-2", "song-3"])
+        XCTAssertEqual(second.map(\.id), ["song-4", "song-5", "song-6", "song-7"])
+        XCTAssertTrue(Set(first.map(\.id)).isDisjoint(with: Set(second.map(\.id))))
+    }
+
+    func testEquivalentSongsAndUnrelatedFamiliarTracksAreRemoved() {
+        let duplicateA = track("duplicate-a", title: "The Song")
+        let duplicateB = track("duplicate-b", title: "The Song")
+        let related = track("related")
+        let unrelated = track("unrelated", artistID: "another-artist")
+        let profile = profile(seed: duplicateA)
+
+        let queue = ArtistMixQueueBuilder.makeQueue(
+            profile: profile,
+            catalogTracks: [duplicateA, duplicateB],
+            familiarTracks: [unrelated, related],
+            historyRecords: [],
+            recentExposureIDs: []
+        )
+
+        XCTAssertEqual(queue.map(\.id), [duplicateA.id, related.id])
+    }
+
+    func testCatalogAndExposurePersistAcrossStoreReloads() async {
+        let suiteName = "ArtistMixStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tracks = (0..<8).map { track("song-\($0)") }
+        let profile = profile(seed: tracks[0])
+        var loaderCalls = 0
+        let loader: @MainActor (String, String) async throws -> ArtistDetail = { _, _ in
+            loaderCalls += 1
+            return self.artistDetail(tracks: tracks)
+        }
+        let firstStore = ArtistMixStore(
+            defaults: defaults,
+            storageKey: "artist-mixes",
+            artistDetailLoader: loader
+        )
+
+        let first = await firstStore.queue(
+            for: profile,
+            historyRecords: [],
+            familiarTracks: []
+        )
+        let reloaded = ArtistMixStore(
+            defaults: defaults,
+            storageKey: "artist-mixes",
+            artistDetailLoader: loader
+        )
+        let second = await reloaded.queue(
+            for: profile,
+            historyRecords: [],
+            familiarTracks: []
+        )
+
+        XCTAssertEqual(loaderCalls, 1)
+        XCTAssertNotEqual(first.first?.id, second.first?.id)
+        XCTAssertTrue(Set(first.map(\.id)).isDisjoint(with: Set(second.map(\.id))))
+    }
+
+    func testFreshCacheSkipsFetchAndStaleCatalogSurvivesRefreshFailure() async {
+        enum TestError: Error { case unavailable }
+        let suiteName = "ArtistMixStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tracks = (0..<6).map { track("song-\($0)") }
+        let profile = profile(seed: tracks[0])
+        var currentDate = Date(timeIntervalSince1970: 1_000)
+        var loaderCalls = 0
+        var shouldFail = false
+        let store = ArtistMixStore(
+            defaults: defaults,
+            storageKey: "artist-mixes",
+            now: { currentDate },
+            artistDetailLoader: { _, _ in
+                loaderCalls += 1
+                if shouldFail { throw TestError.unavailable }
+                return self.artistDetail(tracks: tracks)
+            }
+        )
+
+        await store.prepare(profiles: [profile])
+        await store.prepare(profiles: [profile])
+        XCTAssertEqual(loaderCalls, 1)
+
+        currentDate.addTimeInterval(25 * 60 * 60)
+        shouldFail = true
+        await store.prepare(profiles: [profile], force: true)
+
+        XCTAssertEqual(loaderCalls, 2)
+        XCTAssertEqual(store.catalogSongCount(for: profile), tracks.count)
+        XCTAssertFalse(store.didFail(profile))
+    }
+
+    func testCatalogPreloadingNeverExceedsThreeConcurrentRequests() async {
+        let suiteName = "ArtistMixStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profiles = (0..<8).map { index in
+            let seed = track("seed-\(index)", artistID: "artist-\(index)")
+            return profile(seed: seed)
+        }
+        var activeRequests = 0
+        var maximumActiveRequests = 0
+        let store = ArtistMixStore(
+            defaults: defaults,
+            storageKey: "artist-mixes",
+            artistDetailLoader: { artistID, _ in
+                activeRequests += 1
+                maximumActiveRequests = max(maximumActiveRequests, activeRequests)
+                defer { activeRequests -= 1 }
+                try await Task.sleep(nanoseconds: 5_000_000)
+                return self.artistDetail(tracks: [
+                    self.track("catalog-\(artistID)", artistID: artistID)
+                ])
+            }
+        )
+
+        await store.prepare(profiles: profiles)
+
+        XCTAssertEqual(maximumActiveRequests, 3)
+        XCTAssertTrue(profiles.allSatisfy { store.catalogSongCount(for: $0) == 1 })
+    }
+
+    private func profile(seed: Track) -> ArtistListeningProfile {
+        ArtistListeningProfile(
+            id: "id:\(seed.artistIDs!.first!)",
+            artistID: seed.artistIDs!.first!,
+            name: seed.artist,
+            artworkURL: seed.artworkURL,
+            listenCount: 1,
+            affinity: 1,
+            lastIntentionalListenedAt: Date(timeIntervalSince1970: 100),
+            favoriteRank: nil,
+            tracks: [seed]
+        )
+    }
+
+    private func track(
+        _ id: String,
+        title: String? = nil,
+        artistID: String = "artist"
+    ) -> Track {
+        Track(
+            id: id,
+            title: title ?? id,
+            artist: artistID,
+            artworkURL: "",
+            duration: 180,
+            artistIDs: [artistID],
+            artistCredits: [TrackArtistCredit(id: artistID, name: artistID, artworkURL: nil)]
+        )
+    }
+
+    private func record(_ track: Track, lastListenedAt: Date) -> ListeningRecord {
+        ListeningRecord(
+            track: track,
+            listenCount: 1,
+            preferenceScore: 1,
+            firstListenedAt: lastListenedAt,
+            lastListenedAt: lastListenedAt,
+            lastIntentionalListenedAt: lastListenedAt,
+            lastRotationListenedAt: nil
+        )
+    }
+
+    private func artistDetail(tracks: [Track]) -> ArtistDetail {
+        let encodedTracks = try! JSONEncoder().encode(tracks)
+        let trackObjects = try! JSONSerialization.jsonObject(with: encodedTracks)
+        let payload: [String: Any] = [
+            "id": "artist",
+            "name": "artist",
+            "artworkURL": "",
+            "subtitle": "",
+            "description": "",
+            "popularSongs": trackObjects,
+            "allSongs": trackObjects,
+            "releaseGroups": [],
+            "relatedArtists": []
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: payload)
+        return try! JSONDecoder().decode(ArtistDetail.self, from: data)
     }
 }
 
@@ -444,6 +940,36 @@ final class HomeRecommendationProfileBuilderTests: XCTestCase {
         )
 
         XCTAssertEqual(profile.map(\.id), [intentional.track.id])
+    }
+
+    func testRotationConsumptionDoesNotReorderRecommendationProfile() {
+        let now = Date(timeIntervalSince1970: 20_000_000)
+        let newerIntent = ListeningRecord(
+            track: track("newer", artistID: "newer-artist"),
+            listenCount: 2,
+            preferenceScore: 1,
+            firstListenedAt: now.addingTimeInterval(-2_000),
+            lastListenedAt: now,
+            lastIntentionalListenedAt: now.addingTimeInterval(-100),
+            lastRotationListenedAt: now
+        )
+        let olderIntentConsumedLater = ListeningRecord(
+            track: track("older", artistID: "older-artist"),
+            listenCount: 20,
+            preferenceScore: 10,
+            firstListenedAt: now.addingTimeInterval(-10_000),
+            lastListenedAt: now.addingTimeInterval(100),
+            lastIntentionalListenedAt: now.addingTimeInterval(-500),
+            lastRotationListenedAt: now.addingTimeInterval(100)
+        )
+
+        let profile = HomeRecommendationProfileBuilder.makeTracks(
+            historyRecords: [olderIntentConsumedLater, newerIntent],
+            favorites: [],
+            now: now
+        )
+
+        XCTAssertEqual(profile.map(\.id), [newerIntent.track.id, olderIntentConsumedLater.track.id])
     }
 
     func testProfileDeduplicatesTracksAndLimitsAnArtistWhenAlternativesExist() {
@@ -602,6 +1128,32 @@ final class SearchHistoryStoreTests: XCTestCase {
             store.record("Four")
 
             XCTAssertEqual(store.entries, ["Four", "Three", "Two"])
+        }
+    }
+
+    func testMatchingEntriesFiltersHistoryAndPreservesRecencyOrder() {
+        withStore { store in
+            store.record("Taylor Swift")
+            store.record("Late night jazz")
+            store.record("Swift Current")
+
+            XCTAssertEqual(
+                store.matchingEntries(for: "  SWIFT  "),
+                ["Swift Current", "Taylor Swift"]
+            )
+            XCTAssertEqual(store.matchingEntries(for: "jazz"), ["Late night jazz"])
+        }
+    }
+
+    func testEmptyHistoryFilterReturnsAllEntries() {
+        withStore { store in
+            store.record("Focus music")
+            store.record("Indie pop")
+
+            XCTAssertEqual(
+                store.matchingEntries(for: "  \n "),
+                ["Indie pop", "Focus music"]
+            )
         }
     }
 

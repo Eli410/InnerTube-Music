@@ -3,16 +3,20 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var history: ListeningHistoryStore
     @EnvironmentObject private var recommendations: HomeRecommendationsStore
+    @EnvironmentObject private var artistMixStore: ArtistMixStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: PlayerStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var launchingArtistIDs = Set<String>()
 
     let openDiscover: () -> Void
 
     private var rotationRecords: [ListeningRecord] { history.rotationRecords(limit: 20) }
     private var rotationTracks: [Track] { rotationRecords.map(\.track) }
     private var recentRecords: [ListeningRecord] { history.recentRecords(limit: 12) }
-    private var artistProfiles: [ArtistListeningProfile] { history.artistProfiles(limit: 8) }
+    private var artistProfiles: [ArtistListeningProfile] {
+        history.artistProfiles(favorites: library.favorites, limit: 8)
+    }
 
     var body: some View {
         NavigationStack {
@@ -27,6 +31,7 @@ struct HomeView: View {
                             learningHero
                             favoriteStarters
                             familiarRecommendations
+                            artistMixes
                         } else {
                             familiarRecommendations
                             rotationHero
@@ -41,14 +46,14 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .refreshable {
-                    await refreshRecommendations(force: true)
+                    await refreshHome(force: true)
                 }
             }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
         }
         .task(id: recommendationProfileID) {
-            await refreshRecommendations()
+            await refreshHome()
         }
     }
 
@@ -145,14 +150,14 @@ struct HomeView: View {
             if dynamicTypeSize.isAccessibilitySize {
                 HomeSectionHeader(
                     title: "Your rotation",
-                    subtitle: "Recent choices rise quickly; longtime favorites fade unless you return to them."
+                    subtitle: "Recent choices meet songs you have not heard lately; played tracks make room for others."
                 )
                 rotationNavigationLink
             } else {
                 HStack(alignment: .bottom) {
                     HomeSectionHeader(
                         title: "Your rotation",
-                        subtitle: "Recent choices rise quickly; longtime favorites fade unless you return to them."
+                        subtitle: "Recent choices meet songs you have not heard lately; played tracks make room for others."
                     )
                     Spacer(minLength: 12)
                     rotationNavigationLink
@@ -214,7 +219,7 @@ struct HomeView: View {
                 Text("The songs that fit right now")
                     .font(.title2.bold())
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Balanced from recent choices and enduring favorites, with no permanent number one.")
+                Text("Every play makes room for another recent pick or rediscovery.")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.74))
                     .fixedSize(horizontal: false, vertical: true)
@@ -231,7 +236,7 @@ struct HomeView: View {
     @ViewBuilder
     private var rotationButtons: some View {
         Button {
-            playMix(rotationTracks, preferenceContext: .homeGenerated)
+            playMix(rotationTracks, preferenceContext: .rotation)
         } label: {
             Label("Play rotation", systemImage: "play.fill")
                 .font(.subheadline.weight(.bold))
@@ -245,7 +250,7 @@ struct HomeView: View {
             playMix(
                 rotationTracks,
                 shuffled: true,
-                preferenceContext: .homeGenerated
+                preferenceContext: .rotation
             )
         } label: {
             Label("Shuffle", systemImage: "shuffle")
@@ -362,16 +367,19 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HomeSectionHeader(
                     title: "Your artist mixes",
-                    subtitle: "Grouped from the artist credits in the music you play."
+                    subtitle: "Recent artists, saved favorites, and rediscoveries—each with a changing radio queue."
                 )
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 15) {
                         ForEach(artistProfiles) { profile in
-                            ArtistMixCard(profile: profile) {
-                                playMix(
-                                    profile.tracks,
-                                    preferenceContext: .homeGenerated
-                                )
+                            ArtistMixCard(
+                                profile: profile,
+                                catalogSongCount: artistMixStore.catalogSongCount(for: profile),
+                                isLoading: artistMixStore.isLoading(profile) ||
+                                    launchingArtistIDs.contains(profile.id),
+                                didFail: artistMixStore.didFail(profile)
+                            ) {
+                                startArtistMix(profile)
                             }
                         }
                     }
@@ -397,10 +405,11 @@ struct HomeView: View {
                                 eyebrow: "NEW TO YOU",
                                 showsPlayButton: true
                             ) {
-                                playMix(
-                                    recommendations.discoveryTracks,
-                                    startingWith: track,
-                                    preferenceContext: .homeGenerated
+                                AppHaptics.mediumImpact()
+                                player.play(
+                                    track,
+                                    preferenceContext: .homeGenerated,
+                                    intentionalTrackID: track.id
                                 )
                             }
                         }
@@ -423,7 +432,7 @@ struct HomeView: View {
         // Every favorite is an exclusion and known-artist signal, even when it
         // is not one of the first recommendation seeds.
         let favoriteIDs = library.favorites.map(\.id).sorted().joined(separator: "|")
-        return "\(history.revision):\(favoriteIDs)"
+        return "\(history.tasteRevision):\(favoriteIDs)"
     }
 
     private func refreshRecommendations(force: Bool = false) async {
@@ -432,6 +441,43 @@ struct HomeView: View {
             favorites: library.favorites,
             force: force
         )
+    }
+
+    private func refreshHome(force: Bool = false) async {
+        let profiles = artistProfiles
+        async let recommendationRefresh: Void = recommendations.refresh(
+            historyRecords: history.records,
+            favorites: library.favorites,
+            force: force
+        )
+        async let artistRefresh: Void = artistMixStore.prepare(
+            profiles: profiles,
+            force: force
+        )
+        _ = await (recommendationRefresh, artistRefresh)
+    }
+
+    private func startArtistMix(_ profile: ArtistListeningProfile) {
+        guard launchingArtistIDs.insert(profile.id).inserted else { return }
+        AppHaptics.selection()
+        Task { @MainActor in
+            defer { launchingArtistIDs.remove(profile.id) }
+            let queue = await artistMixStore.queue(
+                for: profile,
+                historyRecords: history.records,
+                familiarTracks: recommendations.automixTracks
+            )
+            guard let first = queue.first else {
+                AppHaptics.warning()
+                return
+            }
+            AppHaptics.mediumImpact()
+            player.play(
+                first,
+                in: queue,
+                preferenceContext: .homeGenerated
+            )
+        }
     }
 
     private func playMix(
@@ -481,6 +527,10 @@ private struct MixArtworkGrid: View {
     let tracks: [Track]
     let dimension: CGFloat
 
+    private var cellDimension: CGFloat {
+        (dimension - 4) / 2
+    }
+
     private var displayedTracks: [Track] {
         guard !tracks.isEmpty else { return [] }
         return (0..<4).map { tracks[$0 % tracks.count] }
@@ -493,10 +543,12 @@ private struct MixArtworkGrid: View {
         ) {
             ForEach(Array(displayedTracks.enumerated()), id: \.offset) { _, track in
                 ArtworkView(url: track.largeArtwork, cornerRadius: 8)
-                    .aspectRatio(1, contentMode: .fit)
+                    .frame(width: cellDimension, height: cellDimension)
+                    .clipped()
             }
         }
         .frame(width: dimension, height: dimension)
+        .clipped()
         .padding(5)
         .background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 18))
         .accessibilityHidden(true)
@@ -633,9 +685,26 @@ private struct ArtistMixCard: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let profile: ArtistListeningProfile
+    let catalogSongCount: Int?
+    let isLoading: Bool
+    let didFail: Bool
     let playAction: () -> Void
 
     private var width: CGFloat { dynamicTypeSize.isAccessibilitySize ? 226 : 178 }
+
+    private var subtitle: String {
+        if isLoading, catalogSongCount == nil {
+            return "Preparing a fresh mix"
+        }
+        if let catalogSongCount, catalogSongCount > 0 {
+            return "\(catalogSongCount) artist songs • radio continues"
+        }
+        if didFail || catalogSongCount == 0 {
+            return "Starts from your music • radio continues"
+        }
+        let seedCount = profile.tracks.count
+        return "\(seedCount) \(seedCount == 1 ? "song" : "songs") ready • radio continues"
+    }
 
     var body: some View {
         Button(action: playAction) {
@@ -643,9 +712,16 @@ private struct ArtistMixCard: View {
                 ZStack(alignment: .bottomTrailing) {
                     ArtworkView(url: profile.artwork, cornerRadius: 22)
                         .frame(width: width, height: width)
-                    Image(systemName: "play.fill")
-                        .font(.headline)
-                        .foregroundStyle(Color.innerTubeBackground)
+                    Group {
+                        if isLoading {
+                            ProgressView()
+                                .tint(Color.innerTubeBackground)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.headline)
+                                .foregroundStyle(Color.innerTubeBackground)
+                        }
+                    }
                         .frame(width: 46, height: 46)
                         .background(.white, in: Circle())
                         .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
@@ -658,7 +734,7 @@ private struct ArtistMixCard: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text("\(profile.listenCount) \(profile.listenCount == 1 ? "listen" : "listens") • \(profile.tracks.count) \(profile.tracks.count == 1 ? "song" : "songs")")
+                    Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -669,8 +745,8 @@ private struct ArtistMixCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(profile.name) mix, \(profile.tracks.count) songs")
-        .accessibilityHint("Plays this artist mix")
+        .accessibilityLabel("\(profile.name) mix, \(subtitle)")
+        .accessibilityHint(isLoading ? "The artist mix is loading" : "Plays this artist radio mix")
     }
 }
 
@@ -697,7 +773,7 @@ private struct RotationView: View {
                                 player.play(
                                     record.track,
                                     in: records.map(\.track),
-                                    preferenceContext: .homeGenerated,
+                                    preferenceContext: .rotation,
                                     intentionalTrackID: record.track.id
                                 )
                             } favoriteAction: {
@@ -705,19 +781,15 @@ private struct RotationView: View {
                             } queueAction: {
                                 player.addToQueue(record.track)
                             }
-                            Text(record.listenCount == 1 ? "1 listen" : "\(record.listenCount) listens")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.innerTubeAccent)
-                                .padding(.leading, 71)
                         }
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Number \(index + 1), \(record.listenCount) listens")
+                    .accessibilityLabel("Number \(index + 1), \(record.track.title)")
                 }
             } header: {
-                Text("Balanced for now")
+                Text("Plays make room for what’s next")
                     .font(.headline)
                     .foregroundStyle(.primary)
                     .textCase(nil)
@@ -750,6 +822,6 @@ private struct RotationView: View {
         let tracks = shuffled ? records.map(\.track).shuffled() : records.map(\.track)
         guard let first = tracks.first else { return }
         AppHaptics.mediumImpact()
-        player.play(first, in: tracks, preferenceContext: .homeGenerated)
+        player.play(first, in: tracks, preferenceContext: .rotation)
     }
 }

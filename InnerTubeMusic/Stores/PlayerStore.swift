@@ -1,12 +1,112 @@
 import AVFoundation
 import Combine
 import MediaPlayer
+import Network
 import OSLog
 #if canImport(UIKit)
 import UIKit
 #endif
+
+private final class PlaybackNetworkPathObserver: @unchecked Sendable {
+    static let shared = PlaybackNetworkPathObserver()
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.eli.innertubemusic.playback-network-path")
+    private let lock = NSLock()
+    private var latestDescription = "status unknown"
+
+    private init() {
+        latestDescription = Self.describe(monitor.currentPath)
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.lock.withLock {
+                self?.latestDescription = Self.describe(path)
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    func snapshot() -> String {
+        lock.withLock { latestDescription }
+    }
+
+    private static func describe(_ path: NWPath) -> String {
+        let status: String
+        switch path.status {
+        case .satisfied: status = "satisfied"
+        case .requiresConnection: status = "requires connection"
+        case .unsatisfied: status = "unsatisfied"
+        @unknown default: status = "unknown"
+        }
+        let interfaces: [(NWInterface.InterfaceType, String)] = [
+            (.cellular, "cellular"),
+            (.wifi, "wifi"),
+            (.wiredEthernet, "wired ethernet"),
+            (.loopback, "loopback"),
+            (.other, "other")
+        ]
+        let interface = interfaces.first(where: { path.usesInterfaceType($0.0) })?.1 ?? "none"
+        return [
+            "status \(status)",
+            "interface \(interface)",
+            "expensive \(path.isExpensive)",
+            "constrained \(path.isConstrained)",
+            "IPv4 \(path.supportsIPv4)",
+            "IPv6 \(path.supportsIPv6)",
+            "DNS \(path.supportsDNS)"
+        ].joined(separator: "; ")
+    }
+}
 #if canImport(AppKit)
 import AppKit
+#endif
+
+#if canImport(UIKit)
+private func centerCroppedSquare(_ image: UIImage) -> UIImage {
+    guard image.size.width > 0, image.size.height > 0 else { return image }
+
+    let edge = min(image.size.width, image.size.height)
+    let squareSize = CGSize(width: edge, height: edge)
+    let scale = max(edge / image.size.width, edge / image.size.height)
+    let drawSize = CGSize(
+        width: image.size.width * scale,
+        height: image.size.height * scale
+    )
+    let drawRect = CGRect(
+        x: (edge - drawSize.width) / 2,
+        y: (edge - drawSize.height) / 2,
+        width: drawSize.width,
+        height: drawSize.height
+    )
+    let format = UIGraphicsImageRendererFormat.preferred()
+    format.scale = image.scale
+    format.opaque = false
+    return UIGraphicsImageRenderer(size: squareSize, format: format).image { _ in
+        image.draw(in: drawRect)
+    }
+}
+#elseif canImport(AppKit)
+private func centerCroppedSquare(_ image: NSImage) -> NSImage {
+    guard image.size.width > 0, image.size.height > 0 else { return image }
+
+    let edge = min(image.size.width, image.size.height)
+    let squareSize = CGSize(width: edge, height: edge)
+    let scale = max(edge / image.size.width, edge / image.size.height)
+    let drawSize = CGSize(
+        width: image.size.width * scale,
+        height: image.size.height * scale
+    )
+    let drawRect = CGRect(
+        x: (edge - drawSize.width) / 2,
+        y: (edge - drawSize.height) / 2,
+        width: drawSize.width,
+        height: drawSize.height
+    )
+    return NSImage(size: squareSize, flipped: false) { _ in
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: drawRect, from: .zero, operation: .copy, fraction: 1)
+        return true
+    }
+}
 #endif
 
 private enum PlaybackPreparationError: LocalizedError {
@@ -34,7 +134,22 @@ private struct PlaybackSource {
     let url: URL
     let mimeType: String
     let audioQualityLabel: String?
+    let loudnessDb: Double?
     let bitrate: Int
+    let client: String
+    let candidateIndex: Int
+    let streamGeneration: Int?
+    let playerFetches: [PlaybackPlayerFetch]
+    let poEvents: [PlaybackPOEvent]
+    let streamCandidates: [PlaybackStreamCandidate]
+    let resolutionContext: String
+    let diagnosticsCapturedUptime: TimeInterval
+    let clientPreparationMilliseconds: Double?
+    let firstCandidateReadyMilliseconds: Double?
+    let allPlayerRequestsSettledMilliseconds: Double?
+    let bridgeCompletedMilliseconds: Double?
+    let selectedPlayerCompletedMilliseconds: Double?
+    let selectedCandidateReadyMilliseconds: Double?
     let headers: [String: String]
     let delivery: AudioStream.Delivery
     let contentLength: Int64
@@ -45,6 +160,7 @@ private struct CachedPlaybackSource {
     let source: PlaybackSource
     let cachedAt: Date
     let cachedPrefix: Data?
+    let cachedMediaFile: PlaybackCachedMediaFile?
 }
 
 private struct InFlightPlaybackSource {
@@ -56,6 +172,131 @@ private struct InFlightPlaybackSource {
 private struct PreparedPlayback {
     let source: PlaybackSource
     let cachedPrefix: Data?
+    let cachedMediaFile: PlaybackCachedMediaFile?
+}
+
+private struct PlayerItemBundle {
+    let item: AVPlayerItem
+    let resourceLoader: ProgressiveMediaResourceLoader?
+    let cachedMediaFile: PlaybackCachedMediaFile?
+    let diagnostics: ActivePlaybackDiagnostics
+}
+
+private struct PreparedSuccessor {
+    let track: Track
+    let predecessorTrackID: String
+    let predecessorItem: AVPlayerItem
+    let targetQueueIndex: Int
+    let queueStructureRevision: Int
+    let playbackCacheGeneration: Int
+    let preparedPlayback: PreparedPlayback
+    let bundle: PlayerItemBundle
+    let enqueuedUptime: TimeInterval
+    var readyUptime: TimeInterval?
+}
+
+private struct QueuePreloadProfile {
+    let id: UUID
+    let startedUptime: TimeInterval
+    var sessionPreparationMilliseconds: Double?
+    var streamLookupMilliseconds: Double?
+    var streamValidationMilliseconds: Double?
+    var sourceResolutionMilliseconds: Double?
+    var prefixFetchMilliseconds: Double?
+    var mediaFetchMilliseconds: Double?
+    var totalMilliseconds: Double?
+    var prefixByteCount = 0
+    var mediaByteCount = 0
+    var delivery: String?
+    var failure: String?
+}
+
+private struct ActivePlaybackLoadTrace {
+    let id: UUID
+    let timestamp: Date
+    let startedUptime: TimeInterval
+    let track: Track
+    let preloadState: PlaybackPreloadState
+    let preloadProfileID: UUID?
+    var delivery: String?
+    var bitrate: Int?
+    var sourceClient: String?
+    var sourceCandidateIndex: Int?
+    var streamGeneration: Int?
+    var playerFetches: [PlaybackPlayerFetch] = []
+    var poEvents: [PlaybackPOEvent] = []
+    var streamCandidates: [PlaybackStreamCandidate] = []
+    var resolutionContext: String?
+    var resolutionAgeMilliseconds: Double?
+    var clientPreparationMilliseconds: Double?
+    var firstCandidateReadyMilliseconds: Double?
+    var allPlayerRequestsSettledMilliseconds: Double?
+    var bridgeCompletedMilliseconds: Double?
+    var selectedPlayerCompletedMilliseconds: Double?
+    var selectedCandidateReadyMilliseconds: Double?
+    var blockedAfterSelectedPlayerMilliseconds: Double?
+    var blockedAfterSelectedCandidateMilliseconds: Double?
+    let initialNetworkPath: String
+    var cachedPrefixByteCount = 0
+    var playerItemIdentity: ObjectIdentifier?
+    var observedPlayerStartMilliseconds: Double?
+    var firstMediaAdvanceMilliseconds: Double?
+    var initialEstimatedAudibleMilliseconds: Double?
+    var initialOutputRoute: String?
+    var audibleEstimateBaseMilliseconds: Double?
+    var routeOutputLatencyMilliseconds: Double?
+    var routeIOBufferMilliseconds: Double?
+    var estimatedAudibleMilliseconds: Double?
+    var outputRoute: String?
+    var outputRouteSignature: String?
+    var stages: [PlaybackLogStage]
+}
+
+private struct OutgoingPlaybackTransfer {
+    let snapshot: PlaybackTransferSnapshot
+    let shouldResumeOnRollback: Bool
+}
+
+private struct IncomingPlaybackBackup {
+    let transferID: UUID
+    let queue: PlaybackQueue
+    let currentTrack: Track?
+    let wantsPlayback: Bool
+    let automixTrackIDs: Set<String>
+    let homeGeneratedTrackIDs: Set<String>
+    let rotationTrackIDs: Set<String>
+    let seenTrackIDs: Set<String>
+    let exhaustedAutomixProfileKey: String?
+    let automixSelectionSession: AutomixSelectionSession?
+    let automixCandidateBuffer: [AutomixCandidate]
+    let automixRemoteSessionID: String?
+    let automixRemoteHasContinuation: Bool
+    let automixRemoteNativeRankOffset: Int
+    let automixRemoteContinuationDepthOffset: Int
+    let automixSelectionProfileKey: String?
+    let automixPreferredSeedID: String?
+    let automixUnproductivePageCount: Int
+    let automixMaximumNativeRank: Int
+    let automixMaximumContinuationDepth: Int
+    let automixNearBoundaryRetryTrackID: String?
+    let prefetchNearBoundaryRetryKey: String?
+    let boundaryWaitingTrackID: String?
+    let elapsed: Double
+    let duration: Double
+    let resolvedPlaybackDuration: Double
+    let audioQualityLabel: String?
+    let activeLoudnessDb: Double?
+    let errorMessage: String?
+    let playerItem: AVPlayerItem?
+    let resourceLoader: ProgressiveMediaResourceLoader?
+    let cachedMediaFile: PlaybackCachedMediaFile?
+    let diagnostics: ActivePlaybackDiagnostics?
+    let nowPlayingArtwork: MPMediaItemArtwork?
+    let listeningSession: ListeningSessionTracker
+    let playbackHabitSessionID: UUID
+    let playbackHabitID: UUID
+    let resolvedPlaybackHabitIDs: Set<UUID>
+    let queueStructureRevision: Int
 }
 
 private struct ActivePlaybackDiagnostics {
@@ -72,21 +313,81 @@ private struct HLSReference {
     let byteRange: ClosedRange<Int64>?
 }
 
+private final class EqualizerItemProcessing: NSObject {
+    let processor = EqualizerAudioProcessor()
+    var preparation: Task<Bool, Never>?
+    var trackLoadingTask: Task<Void, Never>?
+    var isPrepared = false
+    var isUnavailable = false
+}
+
+private struct EqualizerItemReplacement {
+    let id: UUID
+    let originalItem: AVPlayerItem
+    let candidate: PlayerItemBundle
+    let originalResourceLoader: ProgressiveMediaResourceLoader?
+    let originalCachedMediaFile: PlaybackCachedMediaFile?
+    let originalDiagnostics: ActivePlaybackDiagnostics?
+    let position: Double
+}
+
 enum PlaybackPreferenceContext: Equatable {
     case intentional
     case homeGenerated
+    case rotation
+}
+
+enum PlaybackTransferError: LocalizedError, Equatable {
+    case noCurrentPlayback
+    case localOwnershipRequired
+    case transferAlreadyInProgress
+    case transferNotPrepared
+    case transferIDMismatch
+    case seekFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noCurrentPlayback:
+            "There is no current playback session to transfer."
+        case .localOwnershipRequired:
+            "This device does not currently own playback."
+        case .transferAlreadyInProgress:
+            "Another playback transfer is already in progress."
+        case .transferNotPrepared:
+            "Playback has not finished preparing for transfer."
+        case .transferIDMismatch:
+            "The playback transfer no longer matches the active request."
+        case .seekFailed:
+            "The receiving device could not seek to the transferred position."
+        }
+    }
 }
 
 @MainActor
 final class PlaybackProgressState: ObservableObject {
     @Published fileprivate(set) var elapsed: Double = 0
     @Published fileprivate(set) var duration: Double = 0
+
+    /// Updates progress displayed by a playback presentation. PlayerStore uses
+    /// the same state for local AVPlayer samples, while handoff can maintain a
+    /// separate read-only instance for playback owned by another device.
+    func update(elapsed: Double, duration: Double) {
+        let sanitizedDuration = duration.isFinite ? max(duration, 0) : 0
+        let sanitizedElapsed = elapsed.isFinite ? max(elapsed, 0) : 0
+        self.duration = sanitizedDuration
+        self.elapsed = sanitizedDuration > 0
+            ? min(sanitizedElapsed, sanitizedDuration)
+            : sanitizedElapsed
+    }
 }
 
 @MainActor
 final class PlayerStore: ObservableObject {
     private static let maximumDisplayedQueueTrackCount = 30
-    private static let maximumPrefetchedTrackCount = 1
+    private static let maximumPrefetchedAutomixTrackCount = 5
+    private static let maximumPrefetchedArtworkCount = 4
+    private static let queuePreloadDuration: TimeInterval = 10
+    private static let queuePreloadNetworkChunkByteCount: Int64 = 512 * 1_024
     private static let automaticPlaybackRetryDelays: [UInt64] = [
         1_000_000_000,
         2_000_000_000,
@@ -115,11 +416,22 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var displayedQueueTracks: [Track] = []
     @Published private(set) var automixTrackIDs: Set<String> = []
     @Published private(set) var isLoadingAutomix = false
+    @Published private(set) var hasLocalPlaybackOwnership = true
+    @Published private(set) var localPlaybackOwnershipRevision: Int64 = 0
+    @Published private(set) var playbackPositionDiscontinuityRevision: UInt64 = 0
+    @Published private(set) var companionCommandAvailabilityRevision: UInt64 = 0
+    @Published private(set) var companionArtworkData: Data?
     @Published var errorMessage: String?
+    @Published private(set) var equalizerStatusText = "Play a song to preview the equalizer."
+
+    private(set) var playbackIntentRevision: UInt64 = 0
 
     let progress = PlaybackProgressState()
     var elapsed: Double { progress.elapsed }
     var duration: Double { progress.duration }
+    /// Handoff uses this only while a newly claimed destination is waiting for
+    /// AVPlayer to report `.playing`; ordinary presence still uses `isPlaying`.
+    var hasPendingPlaybackIntent: Bool { wantsPlayback }
 
     var nonAutomixQueueTrackCount: Int {
         guard let currentTrackID = currentTrack?.id else { return 0 }
@@ -139,7 +451,8 @@ final class PlayerStore: ObservableObject {
     }
 
     var canShuffleUpcomingQueueTracks: Bool {
-        queue.currentAndUpcomingTracks
+        guard acceptsLocalPlaybackCommands else { return false }
+        return queue.currentAndUpcomingTracks
             .dropFirst()
             .lazy
             .filter { !self.automixTrackIDs.contains($0.id) }
@@ -152,6 +465,22 @@ final class PlayerStore: ObservableObject {
     private let listeningHistory: ListeningHistoryStore
     private let playbackHabits: PlaybackHabitStore
     private let settings: AppSettingsStore
+    private let playbackLog: PlaybackLogStore
+    private let equalizer: EqualizerStore
+    private let equalizerItems = NSMapTable<AVPlayerItem, EqualizerItemProcessing>(
+        keyOptions: .weakMemory, valueOptions: .strongMemory
+    )
+    private var equalizerConversionTask: Task<Void, Never>?
+    private var equalizerConversionID: UUID?
+    private var equalizerConversionAttempt: String?
+    private var equalizerRouteKey: String?
+    private var equalizerReplacement: EqualizerItemReplacement?
+    private var equalizerRollbackID: UUID?
+    private var equalizerRollbackPosition: Double?
+    private var equalizerReplacementTimeout: Task<Void, Never>?
+    private var equalizerSwapInProgress: Bool {
+        equalizerReplacement != nil || equalizerRollbackID != nil
+    }
     private let mediaSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -169,13 +498,15 @@ final class PlayerStore: ObservableObject {
         configuration.timeoutIntervalForRequest = 30
         return URLSession(configuration: configuration)
     }()
-    private let player = AVPlayer()
+    private let player = AVQueuePlayer()
     private var queue = PlaybackQueue()
     private var homeGeneratedTrackIDs = Set<String>()
+    private var rotationTrackIDs = Set<String>()
     private var timeObserver: Any?
     private var timeObserverID = UUID()
     private var playerObservers: Set<AnyCancellable> = []
     private var itemObservers: Set<AnyCancellable> = []
+    private var preparedSuccessorObserver: AnyCancellable?
     private var notificationObservers: [NSObjectProtocol] = []
     private var preparationTask: Task<Void, Never>?
     private var playbackRetryTask: Task<Void, Never>?
@@ -190,10 +521,18 @@ final class PlayerStore: ObservableObject {
     private var prefetchAttemptedTrackIDs: Set<String> = []
     private var cachedPlaybackSources: [String: CachedPlaybackSource] = [:]
     private var inFlightPlaybackSources: [String: InFlightPlaybackSource] = [:]
+    private var queuePreloadProfiles: [String: QueuePreloadProfile] = [:]
     private var playbackCacheGeneration = 0
     private var activeResourceLoader: ProgressiveMediaResourceLoader?
+    private var activeCachedMediaFile: PlaybackCachedMediaFile?
     private var activePlaybackDiagnostics: ActivePlaybackDiagnostics?
+    private var activeLoudnessDb: Double?
     private var playbackRequestID = UUID()
+    private var activePlaybackLoadTrace: ActivePlaybackLoadTrace?
+    private var startupTimeObserver: Any?
+    private var startupTimeObserverID = UUID()
+    private var playbackTraceFinalizationTask: Task<Void, Never>?
+    private var preparedSuccessor: PreparedSuccessor?
     private var recommendationRequestID = UUID()
     private var queueStructureRevision = 0
     private var boundaryWaitingTrackID: String?
@@ -214,6 +553,34 @@ final class PlayerStore: ObservableObject {
     private var automixNearBoundaryRetryTrackID: String?
     private var prefetchNearBoundaryRetryKey: String?
     private var wantsPlayback = false
+    private var outgoingTransfer: OutgoingPlaybackTransfer? {
+        didSet { publishCompanionCommandAvailabilityChange(from: oldValue, to: outgoingTransfer) }
+    }
+    private var pendingIncomingTransfer: PlaybackTransferSnapshot? {
+        didSet {
+            publishCompanionCommandAvailabilityChange(
+                from: oldValue,
+                to: pendingIncomingTransfer
+            )
+        }
+    }
+    private var incomingRestoreTransferID: UUID? {
+        didSet {
+            publishCompanionCommandAvailabilityChange(
+                from: oldValue,
+                to: incomingRestoreTransferID
+            )
+        }
+    }
+    private var incomingPlaybackBackup: IncomingPlaybackBackup? {
+        didSet {
+            publishCompanionCommandAvailabilityChange(
+                from: oldValue,
+                to: incomingPlaybackBackup
+            )
+        }
+    }
+    private var installedIncomingTransferID: UUID?
     private var resolvedPlaybackDuration: Double = 0
     private var didEmitPlaybackReadyHaptic = false
     private var didEmitPlaybackFailureHaptic = false
@@ -228,9 +595,13 @@ final class PlayerStore: ObservableObject {
     private var lyricsLoadTask: Task<Void, Never>?
     private var lyricsLoadTrackID: String?
     private var artworkTask: Task<Void, Never>?
+    private var artworkPrefetchTask: Task<Void, Never>?
+    private var artworkPrefetchTaskID = UUID()
+    private var artworkPrefetchAttemptedTrackIDs = Set<String>()
     private var nowPlayingArtwork: MPMediaItemArtwork?
 #if os(iOS)
     private var isAudioSessionInterrupted = false
+    private var audioSessionInterruptionReasonRawValue: UInt?
     private var playbackRequestedDuringAudioInterruption = false
     private var needsAudioSessionActivationRetry = false
     private var audioSessionActivationRetryTask: Task<Void, Never>?
@@ -241,6 +612,86 @@ final class PlayerStore: ObservableObject {
         cache.countLimit = 8
         return cache
     }()
+
+    private var acceptsLocalPlaybackCommands: Bool {
+        Self.allowsLocalPlaybackCommands(
+            hasLocalOwnership: hasLocalPlaybackOwnership,
+            hasOutgoingTransfer: outgoingTransfer != nil,
+            hasIncomingTransfer: incomingRestoreTransferID != nil ||
+                pendingIncomingTransfer != nil || incomingPlaybackBackup != nil
+        )
+    }
+
+    /// Companion surfaces can use this to avoid claiming that a command was
+    /// accepted while a playback ownership transfer intentionally blocks it.
+    var canAcceptCompanionPlaybackCommands: Bool {
+        acceptsLocalPlaybackCommands
+    }
+
+    /// Reserves the next catalog/playback choice. Any later phone, CarPlay,
+    /// Siri, or Watch command advances the same revision and makes the older
+    /// result ineligible to start playback. Async catalog searches also disarm
+    /// an older pending startup so it cannot begin while the replacement search
+    /// is still running or after that replacement fails.
+    @discardableResult
+    func reservePlaybackIntent(disarmingPendingStartup: Bool = false) -> UInt64 {
+        cancelEqualizerConversion()
+        if disarmingPendingStartup {
+            disarmPendingPlaybackStartup()
+        }
+        playbackIntentRevision &+= 1
+        return playbackIntentRevision
+    }
+
+    func isPlaybackIntentCurrent(_ revision: UInt64) -> Bool {
+        playbackIntentRevision == revision
+    }
+
+    private func disarmPendingPlaybackStartup() {
+        guard wantsPlayback, !isPlaying else { return }
+
+        recordPlaybackLoadStage(
+            "Playback request cancelled",
+            details: "A newer playback intent replaced this request"
+        )
+        finishPlaybackLoadTrace(
+            outcome: .cancelled,
+            failure: "A newer playback intent replaced this request."
+        )
+        preparationTask?.cancel()
+        preparationTask = nil
+        playbackRequestID = UUID()
+        cancelAutomaticPlaybackRetry(resetAttemptCount: true)
+        cancelRecommendationRequest()
+#if os(iOS)
+        cancelAudioSessionActivationRetry(resetAttemptCount: true)
+        playbackRequestedDuringAudioInterruption = false
+#endif
+        queueTransitionStartedAt = nil
+        boundaryWaitingTrackID = nil
+        wantsPlayback = false
+        isLoading = false
+        player.pause()
+        deactivateAudioSessionAfterAbandonedStartup()
+        updateNowPlaying()
+    }
+
+    private func publishCompanionCommandAvailabilityChange<T>(
+        from oldValue: T?,
+        to newValue: T?
+    ) {
+        guard (oldValue == nil) != (newValue == nil) else { return }
+        companionCommandAvailabilityRevision &+= 1
+    }
+
+    static func allowsLocalPlaybackCommands(
+        hasLocalOwnership _: Bool,
+        hasOutgoingTransfer: Bool,
+        hasIncomingTransfer: Bool
+    ) -> Bool {
+        !hasOutgoingTransfer && !hasIncomingTransfer
+    }
+
     private let prefixCache = PlaybackPrefixCache(
         directory: FileManager.default.temporaryDirectory
             .appendingPathComponent("InnerTubeMusicPlayback", isDirectory: true)
@@ -252,22 +703,31 @@ final class PlayerStore: ObservableObject {
         lyrics: LyricsStore,
         listeningHistory: ListeningHistoryStore,
         playbackHabits: PlaybackHabitStore,
-        settings: AppSettingsStore
+        settings: AppSettingsStore,
+        playbackLog: PlaybackLogStore,
+        equalizer: EqualizerStore? = nil
     ) {
         self.youtube = youtube
         self.lyrics = lyrics
         self.listeningHistory = listeningHistory
         self.playbackHabits = playbackHabits
         self.settings = settings
+        self.playbackLog = playbackLog
+        self.equalizer = equalizer ?? EqualizerStore()
+        _ = PlaybackNetworkPathObserver.shared
         // Playback sources require app-owned headers or a custom resource
         // loader. Keep AVPlayer on-device so AirPlay routes rendered audio
         // instead of asking the receiver to open those sources itself.
         player.allowsExternalPlayback = false
+        // The logical PlaybackQueue remains authoritative so listening-history
+        // and Automix accounting complete before the prepared successor moves.
+        player.actionAtItemEnd = .pause
         clearOrphanedPlaybackFiles()
         configureAudioSession()
         configureRemoteCommands()
         observePlayer()
         observeSettings()
+        observeEqualizer()
     }
 
     deinit {
@@ -278,24 +738,30 @@ final class PlayerStore: ObservableObject {
             }
         }
         preparationTask?.cancel()
+        equalizerConversionTask?.cancel()
+        equalizerReplacementTimeout?.cancel()
         playbackRetryTask?.cancel()
         recommendationTask?.cancel()
         prefetchTask?.cancel()
         inFlightPlaybackSources.values.forEach { $0.task.cancel() }
         lyricsLoadTask?.cancel()
         artworkTask?.cancel()
+        artworkPrefetchTask?.cancel()
+        playbackTraceFinalizationTask?.cancel()
 #if os(iOS)
         audioSessionActivationRetryTask?.cancel()
 #endif
         activeResourceLoader?.invalidate()
+        preparedSuccessor?.bundle.resourceLoader?.invalidate()
         mediaSession.invalidateAndCancel()
         artworkSession.invalidateAndCancel()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
+        if let startupTimeObserver { player.removeTimeObserver(startupTimeObserver) }
         notificationObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
-    /// Keeps UI-rate work out of background audio playback. Lyrics, one-track
-    /// queue preparation, current-track streaming, and remote commands remain
+    /// Keeps UI-rate work out of background audio playback. Lyrics, queue
+    /// preparation, current-track streaming, and remote commands remain
     /// active while presentation-only work waits for a visible scene.
     func setPresentationActive(_ isActive: Bool, for presentationID: UUID) {
         let wasActive = isHandsetPresentationActive
@@ -374,14 +840,30 @@ final class PlayerStore: ObservableObject {
         preferenceContext: PlaybackPreferenceContext = .intentional,
         intentionalTrackID: String? = nil
     ) {
-        creditPlaybackThroughCurrentTimeIfNeeded()
-        recordManualDepartureFromCurrentTrack()
+        let selectionUptime = ProcessInfo.processInfo.systemUptime
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
+        recoverAudioSessionForExplicitPlaybackIfNeeded()
+        let coalescesActiveLoad = Self.shouldCoalescePlaybackSelection(
+            requestedTrackID: track.id,
+            currentTrackID: currentTrack?.id,
+            wantsPlayback: wantsPlayback,
+            isPlaying: isPlaying,
+            activeLoadTrackID: activePlaybackLoadTrace?.track.id
+        )
+        if !coalescesActiveLoad {
+            creditPlaybackThroughCurrentTimeIfNeeded()
+            recordManualDepartureFromCurrentTrack()
+        }
         cancelRecommendationRequest()
         resetAutomixSelectionState()
         queueStructureRevision += 1
         automixTrackIDs.removeAll()
         queue.select(track, from: tracks)
-        homeGeneratedTrackIDs = preferenceContext == .homeGenerated
+        homeGeneratedTrackIDs = preferenceContext != .intentional
+            ? Set(queue.tracks.map(\.id))
+            : []
+        rotationTrackIDs = preferenceContext == .rotation
             ? Set(queue.tracks.map(\.id))
             : []
         if let intentionalTrackID {
@@ -390,25 +872,294 @@ final class PlayerStore: ObservableObject {
         seenTrackIDs = Set(queue.tracks.map(\.id))
         exhaustedAutomixProfileKey = nil
         automixPreferredSeedID = track.id
+        if coalescesActiveLoad {
+            recordPlaybackLoadStage(
+                "Repeated selection reused active load",
+                details: "Queue context updated without restarting playback preparation"
+            )
+            publishQueue()
+            if player.currentItem != nil {
+                requestPlayerPlayback()
+            }
+            ensureAutomixTail()
+            return
+        }
         playbackHabitSessionID = UUID()
         playbackHabitID = UUID()
         resolvedPlaybackHabitIDs.removeAll(keepingCapacity: true)
         consecutiveAutomixPlaybackFailureCount = 0
         listeningSession.begin(trackID: track.id)
         recordPlaybackHabit(.intentionalSelection, for: track)
-        startPlayback(track)
+        startPlayback(track, selectionUptime: selectionUptime)
         publishQueue()
         ensureAutomixTail()
     }
 
+    static func shouldCoalescePlaybackSelection(
+        requestedTrackID: String,
+        currentTrackID: String?,
+        wantsPlayback: Bool,
+        isPlaying: Bool,
+        activeLoadTrackID: String?
+    ) -> Bool {
+        wantsPlayback &&
+            !isPlaying &&
+            requestedTrackID == currentTrackID &&
+            requestedTrackID == activeLoadTrackID
+    }
+
+    private func playbackPreloadState(
+        for trackID: String,
+        cachedPlayback: PreparedPlayback?
+    ) -> PlaybackPreloadState {
+        if let cachedPlayback {
+            let cachedByteCount = cachedPlayback.cachedPrefix?.count ?? 0
+            if Self.hasCompleteCachedMedia(
+                cachedByteCount: cachedByteCount,
+                contentLength: cachedPlayback.source.contentLength
+            ) {
+                return .mediaReady
+            }
+            return cachedByteCount > 0 ? .prefixReady : .sourceReady
+        }
+        if let inFlight = inFlightPlaybackSources[trackID],
+           inFlight.generation == playbackCacheGeneration {
+            return .inProgress
+        }
+        return .notPreloaded
+    }
+
+    private func beginPlaybackLoadTrace(
+        for track: Track,
+        preloadState: PlaybackPreloadState,
+        isAutomaticRetry: Bool,
+        selectionUptime: TimeInterval? = nil
+    ) {
+        if let trace = activePlaybackLoadTrace {
+            let elapsed = Self.elapsedMilliseconds(since: trace.startedUptime)
+            if playbackTraceReachedOutputDeadline(
+                trace,
+                elapsedMilliseconds: elapsed,
+                requiresActiveTransport: true
+            ) {
+                finishPlaybackLoadTrace(outcome: .playing)
+            } else if trace.observedPlayerStartMilliseconds != nil {
+                finishPlaybackLoadTrace(
+                    outcome: .cancelled,
+                    failure: "Playback was superseded before the estimated output deadline."
+                )
+            } else {
+                finishPlaybackLoadTrace(
+                    outcome: .cancelled,
+                    failure: "Superseded by another playback request."
+                )
+            }
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let startedUptime = min(selectionUptime ?? now, now)
+        let preloadProfile = queuePreloadProfiles[track.id]
+        activePlaybackLoadTrace = ActivePlaybackLoadTrace(
+            id: UUID(),
+            timestamp: Date().addingTimeInterval(startedUptime - now),
+            startedUptime: startedUptime,
+            track: track,
+            preloadState: preloadState,
+            preloadProfileID: preloadProfile?.id,
+            initialNetworkPath: PlaybackNetworkPathObserver.shared.snapshot(),
+            stages: [
+                PlaybackLogStage(
+                    name: "Playback requested",
+                    elapsedMilliseconds: 0,
+                    details: isAutomaticRetry ? "Automatic retry" : nil
+                ),
+                PlaybackLogStage(
+                    name: "Queue preload check",
+                    elapsedMilliseconds: 0,
+                    details: preloadState.title
+                ),
+                PlaybackLogStage(
+                    name: "Background network work at request",
+                    elapsedMilliseconds: 0,
+                    details: [
+                        "queue prefetch active \(prefetchTrackID != nil)",
+                        "in-flight source resolutions \(inFlightPlaybackSources.count)"
+                    ].joined(separator: "; ")
+                )
+            ]
+        )
+    }
+
+    private func recordPlaybackLoadStage(
+        _ name: String,
+        durationMilliseconds: Double? = nil,
+        details: String? = nil,
+        traceID: UUID? = nil,
+        elapsedMilliseconds: Double? = nil
+    ) {
+        guard var trace = activePlaybackLoadTrace,
+              traceID == nil || trace.id == traceID else { return }
+        let elapsed = elapsedMilliseconds
+            ?? Self.elapsedMilliseconds(since: trace.startedUptime)
+        trace.stages.append(PlaybackLogStage(
+            name: name,
+            elapsedMilliseconds: elapsed,
+            durationMilliseconds: durationMilliseconds,
+            details: details
+        ))
+        activePlaybackLoadTrace = trace
+    }
+
+    private func finishPlaybackLoadTrace(
+        outcome: PlaybackLoadOutcome,
+        failure: String? = nil
+    ) {
+        guard let trace = activePlaybackLoadTrace else { return }
+        playbackTraceFinalizationTask?.cancel()
+        playbackTraceFinalizationTask = nil
+        removeStartupTimeObserver()
+        let profile = queuePreloadProfiles[trace.track.id].flatMap {
+            $0.id == trace.preloadProfileID ? $0 : nil
+        }
+        let actualElapsedMilliseconds = Self.elapsedMilliseconds(
+            since: trace.startedUptime
+        )
+        let entry = PlaybackLogEntry(
+            id: trace.id,
+            timestamp: trace.timestamp,
+            trackID: trace.track.id,
+            title: trace.track.title,
+            artist: trace.track.artist,
+            preload: PlaybackPreloadMetrics(
+                state: trace.preloadState,
+                sessionPreparationMilliseconds: profile?.sessionPreparationMilliseconds,
+                streamLookupMilliseconds: profile?.streamLookupMilliseconds,
+                streamValidationMilliseconds: profile?.streamValidationMilliseconds,
+                sourceResolutionMilliseconds: profile?.sourceResolutionMilliseconds,
+                prefixFetchMilliseconds: profile?.prefixFetchMilliseconds,
+                mediaFetchMilliseconds: profile?.mediaFetchMilliseconds,
+                totalMilliseconds: profile?.totalMilliseconds,
+                prefixByteCount: profile?.prefixByteCount ?? 0,
+                mediaByteCount: profile?.mediaByteCount,
+                details: profile?.failure
+            ),
+            delivery: trace.delivery,
+            bitrate: trace.bitrate,
+            sourceClient: trace.sourceClient,
+            sourceCandidateIndex: trace.sourceCandidateIndex,
+            streamGeneration: trace.streamGeneration,
+            playerFetches: trace.playerFetches.isEmpty ? nil : trace.playerFetches,
+            poEvents: trace.poEvents.isEmpty ? nil : trace.poEvents,
+            streamCandidates: trace.streamCandidates.isEmpty ? nil : trace.streamCandidates,
+            resolutionContext: trace.resolutionContext,
+            resolutionAgeMilliseconds: trace.resolutionAgeMilliseconds,
+            clientPreparationMilliseconds: trace.clientPreparationMilliseconds,
+            firstCandidateReadyMilliseconds: trace.firstCandidateReadyMilliseconds,
+            allPlayerRequestsSettledMilliseconds: trace.allPlayerRequestsSettledMilliseconds,
+            bridgeCompletedMilliseconds: trace.bridgeCompletedMilliseconds,
+            selectedPlayerCompletedMilliseconds: trace.selectedPlayerCompletedMilliseconds,
+            selectedCandidateReadyMilliseconds: trace.selectedCandidateReadyMilliseconds,
+            blockedAfterSelectedPlayerMilliseconds: trace.blockedAfterSelectedPlayerMilliseconds,
+            blockedAfterSelectedCandidateMilliseconds: trace.blockedAfterSelectedCandidateMilliseconds,
+            initialNetworkPath: trace.initialNetworkPath,
+            finalNetworkPath: PlaybackNetworkPathObserver.shared.snapshot(),
+            cachedPrefixByteCount: trace.cachedPrefixByteCount,
+            outcome: outcome,
+            totalMilliseconds: outcome == .playing
+                ? (trace.estimatedAudibleMilliseconds ?? actualElapsedMilliseconds)
+                : actualElapsedMilliseconds,
+            observedPlayerStartMilliseconds: trace.observedPlayerStartMilliseconds,
+            firstMediaAdvanceMilliseconds: trace.firstMediaAdvanceMilliseconds,
+            initialEstimatedAudibleMilliseconds: trace.initialEstimatedAudibleMilliseconds,
+            initialOutputRoute: trace.initialOutputRoute,
+            audibleEstimateBaseMilliseconds: trace.audibleEstimateBaseMilliseconds,
+            routeOutputLatencyMilliseconds: trace.routeOutputLatencyMilliseconds,
+            routeIOBufferMilliseconds: trace.routeIOBufferMilliseconds,
+            estimatedAudibleMilliseconds: trace.estimatedAudibleMilliseconds,
+            outputRoute: trace.outputRoute,
+            stages: trace.stages.sorted {
+                $0.elapsedMilliseconds < $1.elapsedMilliseconds
+            },
+            failure: failure
+        )
+        activePlaybackLoadTrace = nil
+        let playbackLog = playbackLog
+        Task { @MainActor in
+            playbackLog.record(entry)
+        }
+    }
+
+    private static func elapsedMilliseconds(since uptime: TimeInterval) -> Double {
+        max((ProcessInfo.processInfo.systemUptime - uptime) * 1_000, 0)
+    }
+
+    private func playbackTraceMatchesCurrentItem(
+        _ trace: ActivePlaybackLoadTrace
+    ) -> Bool {
+        guard let item = player.currentItem,
+              let itemIdentity = trace.playerItemIdentity else { return false }
+        return ObjectIdentifier(item) == itemIdentity &&
+            currentTrack?.id == trace.track.id
+    }
+
+    private func playbackTraceReachedOutputDeadline(
+        _ trace: ActivePlaybackLoadTrace,
+        elapsedMilliseconds: Double,
+        requiresActiveTransport: Bool
+    ) -> Bool {
+        Self.confirmsPlaybackOutputDeadline(
+            firstMediaAdvanceWasObserved: trace.firstMediaAdvanceMilliseconds != nil,
+            elapsedMilliseconds: elapsedMilliseconds,
+            estimatedAudibleMilliseconds: trace.estimatedAudibleMilliseconds,
+            routeIOBufferMilliseconds: trace.routeIOBufferMilliseconds,
+            currentItemMatches: playbackTraceMatchesCurrentItem(trace),
+            transportIsActive: !requiresActiveTransport ||
+                (wantsPlayback && player.timeControlStatus == .playing)
+        )
+    }
+
+    static func confirmsPlaybackOutputDeadline(
+        firstMediaAdvanceWasObserved: Bool,
+        elapsedMilliseconds: Double,
+        estimatedAudibleMilliseconds: Double?,
+        routeIOBufferMilliseconds: Double?,
+        currentItemMatches: Bool,
+        transportIsActive: Bool
+    ) -> Bool {
+        guard firstMediaAdvanceWasObserved,
+              elapsedMilliseconds.isFinite,
+              let estimatedAudibleMilliseconds,
+              estimatedAudibleMilliseconds.isFinite,
+              currentItemMatches,
+              transportIsActive else { return false }
+        let ioBuffer = routeIOBufferMilliseconds.flatMap { value in
+            value.isFinite ? max(value, 0) : nil
+        } ?? 0
+        return elapsedMilliseconds >= max(estimatedAudibleMilliseconds, 0) + ioBuffer
+    }
+
     private func startPlayback(
         _ track: Track,
-        automaticRetryPosition: Double? = nil
+        automaticRetryPosition: Double? = nil,
+        selectionUptime: TimeInterval? = nil
     ) {
+        cancelEqualizerConversion()
+        equalizerRollbackID = nil
 #if os(iOS)
         cancelAudioSessionActivationRetry(resetAttemptCount: true)
 #endif
         let isAutomaticRetry = automaticRetryPosition != nil
+        let cachedPlayback = cachedPlaybackIfUsable(for: track.id)
+        beginPlaybackLoadTrace(
+            for: track,
+            preloadState: playbackPreloadState(
+                for: track.id,
+                cachedPlayback: cachedPlayback
+            ),
+            isAutomaticRetry: isAutomaticRetry,
+            selectionUptime: selectionUptime
+        )
+        let loadTraceID = activePlaybackLoadTrace?.id
         if !isAutomaticRetry {
             cancelAutomaticPlaybackRetry(resetAttemptCount: true)
         }
@@ -423,9 +1174,10 @@ final class PlayerStore: ObservableObject {
         boundaryWaitingTrackID = nil
 
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        removeAllPlayerItems()
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
+        activeCachedMediaFile = nil
         activePlaybackDiagnostics = nil
         itemObservers.removeAll()
 
@@ -443,19 +1195,41 @@ final class PlayerStore: ObservableObject {
         isPlaying = false
         wantsPlayback = true
         errorMessage = nil
+#if os(iOS)
+        let audioSessionActivationStartedAt = ProcessInfo.processInfo.systemUptime
+        if activatePlaybackAudioSession() {
+            let session = AVAudioSession.sharedInstance()
+            recordPlaybackLoadStage(
+                "Audio session activated",
+                durationMilliseconds: Self.elapsedMilliseconds(
+                    since: audioSessionActivationStartedAt
+                ),
+                details: "Route: \(Self.audioOutputsDescription(session.currentRoute.outputs)); reported output latency: \(Self.formatted(max(session.outputLatency * 1_000, 0))) ms; I/O buffer: \(Self.formatted(max(session.ioBufferDuration * 1_000, 0))) ms"
+            )
+        }
+#endif
         if !isAutomaticRetry {
             artworkTask?.cancel()
             artworkTask = nil
-            nowPlayingArtwork = artworkCache.object(forKey: track.id as NSString)
+            setNowPlayingArtwork(
+                artworkCache.object(forKey: Self.artworkCacheKey(for: track))
+            )
         }
         updateNowPlaying()
         if !isAutomaticRetry {
             loadNowPlayingArtwork(for: track)
         }
 
-        if let cachedPlayback = cachedPlaybackIfUsable(for: track.id) {
+        if let cachedPlayback {
             Self.logger.info(
                 "Queue playback cache hit for \(track.id, privacy: .public); prefix=\(cachedPlayback.cachedPrefix?.count ?? 0, privacy: .public) bytes"
+            )
+            recordPlaybackLoadStage(
+                "Playback source available",
+                durationMilliseconds: 0,
+                details: cachedPlayback.cachedPrefix?.isEmpty == false
+                    ? "Validated source and cached audio prefix"
+                    : "Validated source"
             )
             installPreparedPlayback(
                 cachedPlayback,
@@ -466,13 +1240,22 @@ final class PlayerStore: ObservableObject {
         }
 
         Self.logger.info("Queue playback cache miss for \(track.id, privacy: .public)")
+        let resolutionStartedAt = ProcessInfo.processInfo.systemUptime
         preparationTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let preparedPlayback = try await resolvePlayback(for: track.id)
+                let preparedPlayback = try await resolvePlayback(
+                    for: track,
+                    traceID: loadTraceID
+                )
                 try Task.checkCancellation()
 
                 guard playbackRequestID == requestID else { return }
+                recordPlaybackLoadStage(
+                    "Playback source available",
+                    durationMilliseconds: Self.elapsedMilliseconds(since: resolutionStartedAt),
+                    details: "Resolved and validated for foreground playback"
+                )
                 installPreparedPlayback(
                     preparedPlayback,
                     for: track,
@@ -482,6 +1265,15 @@ final class PlayerStore: ObservableObject {
             } catch {
                 guard playbackRequestID == requestID else { return }
                 preparationTask = nil
+                recordPlaybackLoadStage(
+                    "Playback preparation failed",
+                    durationMilliseconds: Self.elapsedMilliseconds(since: resolutionStartedAt),
+                    details: error.localizedDescription
+                )
+                finishPlaybackLoadTrace(
+                    outcome: .failed,
+                    failure: error.localizedDescription
+                )
                 if scheduleAutomaticPlaybackRetry(after: error, for: track) {
                     return
                 }
@@ -499,6 +1291,7 @@ final class PlayerStore: ObservableObject {
                 isLoading = false
                 isPlaying = false
                 wantsPlayback = false
+                deactivateAudioSessionAfterAbandonedStartup()
                 errorMessage = error.localizedDescription
                 emitPlaybackFailureHaptic()
                 updateNowPlaying()
@@ -509,40 +1302,153 @@ final class PlayerStore: ObservableObject {
     private func installPreparedPlayback(
         _ preparedPlayback: PreparedPlayback,
         for track: Track,
-        automaticRetryPosition: Double?
+        automaticRetryPosition: Double?,
+        requestsPlayback: Bool = true
     ) {
         let source = preparedPlayback.source
-        audioQualityLabel = source.audioQualityLabel
-        activePlaybackDiagnostics = ActivePlaybackDiagnostics(
-            delivery: source.delivery,
-            mimeType: source.mimeType,
-            bitrate: source.bitrate,
-            contentLength: source.contentLength,
-            cachedPrefixByteCount: preparedPlayback.cachedPrefix?.count ?? 0
-        )
-
-        let asset: AVURLAsset
-        if source.delivery == .progressive {
-            let resourceLoader = ProgressiveMediaResourceLoader(
-                sourceURL: source.url,
-                headers: source.headers,
-                contentLength: source.contentLength,
-                cachedPrefix: preparedPlayback.cachedPrefix
+        if activePlaybackLoadTrace?.track.id != track.id {
+            beginPlaybackLoadTrace(
+                for: track,
+                preloadState: playbackPreloadState(
+                    for: track.id,
+                    cachedPlayback: preparedPlayback
+                ),
+                isAutomaticRetry: automaticRetryPosition != nil
             )
-            asset = resourceLoader.makeAsset(mimeType: source.mimeType)
-            activeResourceLoader = resourceLoader
-            player.automaticallyWaitsToMinimizeStalling = false
-        } else {
-            asset = AVURLAsset(
-                url: source.url,
-                options: [
-                    AVURLAssetOverrideMIMETypeKey: source.mimeType,
-                    "AVURLAssetHTTPHeaderFieldsKey": source.headers
-                ]
+            recordPlaybackLoadStage(
+                "Playback source available",
+                details: "Prepared before player installation"
             )
-            player.automaticallyWaitsToMinimizeStalling = true
         }
-        let item = AVPlayerItem(asset: asset)
+        if var trace = activePlaybackLoadTrace {
+            trace.delivery = source.delivery.rawValue
+            trace.bitrate = source.bitrate > 0 ? source.bitrate : nil
+            trace.sourceClient = source.client
+            trace.sourceCandidateIndex = source.candidateIndex
+            trace.streamGeneration = source.streamGeneration
+            trace.playerFetches = source.playerFetches
+            trace.poEvents = source.poEvents
+            trace.streamCandidates = source.streamCandidates
+            trace.resolutionContext = source.resolutionContext
+            trace.resolutionAgeMilliseconds = max(
+                (ProcessInfo.processInfo.systemUptime - source.diagnosticsCapturedUptime) * 1_000,
+                0
+            )
+            trace.clientPreparationMilliseconds = source.clientPreparationMilliseconds
+            trace.firstCandidateReadyMilliseconds = source.firstCandidateReadyMilliseconds
+            trace.allPlayerRequestsSettledMilliseconds = source.allPlayerRequestsSettledMilliseconds
+            trace.bridgeCompletedMilliseconds = source.bridgeCompletedMilliseconds
+            trace.selectedPlayerCompletedMilliseconds = source.selectedPlayerCompletedMilliseconds
+            trace.selectedCandidateReadyMilliseconds = source.selectedCandidateReadyMilliseconds
+            trace.blockedAfterSelectedPlayerMilliseconds = {
+                guard let completed = source.bridgeCompletedMilliseconds,
+                      let ready = source.selectedPlayerCompletedMilliseconds else { return nil }
+                return max(completed - ready, 0)
+            }()
+            trace.blockedAfterSelectedCandidateMilliseconds = {
+                guard let completed = source.bridgeCompletedMilliseconds,
+                      let ready = source.selectedCandidateReadyMilliseconds else { return nil }
+                return max(completed - ready, 0)
+            }()
+            trace.cachedPrefixByteCount = preparedPlayback.cachedPrefix?.count ?? 0
+            activePlaybackLoadTrace = trace
+        }
+        audioQualityLabel = source.audioQualityLabel
+        let traceID = activePlaybackLoadTrace?.id
+        let traceStartedUptime = activePlaybackLoadTrace?.startedUptime
+        let bundle = makePlayerItemBundle(
+            preparedPlayback,
+            for: track,
+            onFirstBytes: { [weak self] origin, byteCount in
+                let elapsed = traceStartedUptime.map {
+                    max(
+                        (ProcessInfo.processInfo.systemUptime - $0) * 1_000,
+                        0
+                    )
+                }
+                Task { @MainActor [weak self] in
+                    self?.recordPlaybackLoadStage(
+                        "First media bytes supplied",
+                        details: "\(byteCount) bytes from \(origin.rawValue); this is asset input, not audible output",
+                        traceID: traceID,
+                        elapsedMilliseconds: elapsed
+                    )
+                }
+            },
+            onLoadingRequestEvent: { [weak self] event in
+                guard let traceID else { return }
+                let elapsed = traceStartedUptime.map {
+                    max(
+                        (ProcessInfo.processInfo.systemUptime - $0) * 1_000,
+                        0
+                    )
+                }
+                Task { @MainActor [weak self] in
+                    switch event {
+                    case .started(let request):
+                        self?.recordPlaybackLoadStage(
+                            "Media byte request",
+                            details: [
+                                "id \(request.id.uuidString)",
+                                request.requestsAllDataToEndOfResource
+                                    ? "all remaining bytes"
+                                    : "bounded range",
+                                "requested offset \(request.requestedOffset)",
+                                "current offset \(request.currentOffset)",
+                                "requested length \(request.requestedLength)",
+                                "resolved end \(request.resolvedEnd) of \(request.contentLength)",
+                                "cached prefix \(request.cachedPrefixByteCount) bytes"
+                            ].joined(separator: "; "),
+                            traceID: traceID,
+                            elapsedMilliseconds: elapsed
+                        )
+                    case .chunk(let chunk):
+                        self?.recordPlaybackLoadStage(
+                            "Media byte chunk supplied",
+                            durationMilliseconds: chunk.durationMilliseconds,
+                            details: ([
+                                "request \(chunk.requestID.uuidString)",
+                                chunk.origin.rawValue,
+                                "range \(chunk.startOffset)-\(chunk.endOffset)",
+                                "\(chunk.byteCount) bytes"
+                            ] + [chunk.networkMetrics].compactMap { $0 })
+                                .joined(separator: "; "),
+                            traceID: traceID,
+                            elapsedMilliseconds: elapsed
+                        )
+                    case .finished(
+                        let request,
+                        let completed,
+                        let cachedByteCount,
+                        let networkByteCount,
+                        let networkFetchCount,
+                        let requestElapsedMilliseconds
+                    ):
+                        self?.recordPlaybackLoadStage(
+                            completed
+                                ? "Media byte request completed"
+                                : "Media byte request interrupted",
+                            durationMilliseconds: requestElapsedMilliseconds,
+                            details: [
+                                "id \(request.id.uuidString)",
+                                "cached \(cachedByteCount) bytes",
+                                "network \(networkByteCount) bytes in \(networkFetchCount) fetches"
+                            ].joined(separator: "; "),
+                            traceID: traceID,
+                            elapsedMilliseconds: elapsed
+                        )
+                    }
+                }
+            }
+        )
+        player.automaticallyWaitsToMinimizeStalling = source.delivery != .progressive
+        if source.delivery != .progressive {
+            recordPlaybackLoadStage(
+                "First-byte timing delegated",
+                details: "HLS networking is managed inside AVPlayer"
+            )
+        }
+        let item = bundle.item
         resolvedPlaybackDuration = source.duration
         if source.duration.isFinite, source.duration >= 1 {
             let lyrics = lyrics
@@ -560,25 +1466,576 @@ final class PlayerStore: ObservableObject {
         if duration != playbackDuration {
             progress.duration = playbackDuration
         }
+        guard installAsOnlyPlayerItem(item) else {
+            bundle.resourceLoader?.invalidate()
+            activePlaybackDiagnostics = nil
+            activeResourceLoader = nil
+            activeCachedMediaFile = nil
+            handlePlaybackFailure(
+                fallback: "AVQueuePlayer rejected the prepared current item."
+            )
+            return
+        }
+        activePlaybackDiagnostics = bundle.diagnostics
+        activeResourceLoader = bundle.resourceLoader
+        activeCachedMediaFile = bundle.cachedMediaFile
+        activeLoudnessDb = source.loudnessDb
+        applyEffectiveVolume()
+        observe(item)
+        reconcilePreparedSuccessor()
+        recordPlaybackLoadStage(
+            "Player item installed",
+            details: bundle.cachedMediaFile == nil
+                ? source.delivery.rawValue
+                : "\(source.delivery.rawValue); direct local full cache"
+        )
+        if let automaticRetryPosition {
+            performSeek(to: automaticRetryPosition)
+        }
+        preparationTask = nil
+        updateNowPlaying()
+        if requestsPlayback {
+            requestPlayerPlayback()
+        }
+    }
+
+    private func makePlayerItemBundle(
+        _ preparedPlayback: PreparedPlayback,
+        for track: Track,
+        reportsResourceLoaderFailures: Bool = true,
+        onFirstBytes: (@Sendable (
+            ProgressiveMediaResourceLoader.FirstByteOrigin,
+            Int
+        ) -> Void)? = nil,
+        onLoadingRequestEvent: (@Sendable (
+            ProgressiveMediaResourceLoader.LoadingRequestEvent
+        ) -> Void)? = nil
+    ) -> PlayerItemBundle {
+        let source = preparedPlayback.source
+        let resourceLoader: ProgressiveMediaResourceLoader?
+        let cachedMediaFile: PlaybackCachedMediaFile?
+        let asset: AVURLAsset
+        if let file = preparedPlayback.cachedMediaFile,
+           Self.shouldUseLocalCachedMediaFile(
+               delivery: source.delivery,
+               cachedFileByteCount: file.byteCount,
+               contentLength: source.contentLength,
+               fileExists: FileManager.default.fileExists(atPath: file.url.path)
+           ) {
+            resourceLoader = nil
+            cachedMediaFile = file
+            asset = AVURLAsset(
+                url: file.url,
+                options: [
+                    AVURLAssetOverrideMIMETypeKey: source.mimeType,
+                    AVURLAssetPreferPreciseDurationAndTimingKey: false
+                ]
+            )
+        } else if source.delivery == .progressive {
+            let loader = ProgressiveMediaResourceLoader(
+                sourceURL: source.url,
+                headers: source.headers,
+                contentLength: source.contentLength,
+                cachedPrefix: preparedPlayback.cachedPrefix,
+                onFirstBytes: onFirstBytes,
+                onLoadingRequestEvent: onLoadingRequestEvent,
+                reportsFailures: reportsResourceLoaderFailures
+            )
+            resourceLoader = loader
+            cachedMediaFile = nil
+            asset = loader.makeAsset(mimeType: source.mimeType)
+        } else {
+            resourceLoader = nil
+            cachedMediaFile = nil
+            asset = AVURLAsset(
+                url: source.url,
+                options: [
+                    AVURLAssetOverrideMIMETypeKey: source.mimeType,
+                    "AVURLAssetHTTPHeaderFieldsKey": source.headers
+                ]
+            )
+        }
+        let item: AVPlayerItem
+        if let automaticallyLoadedAssetKeys = Self.automaticallyLoadedAssetKeys(
+            for: source.delivery
+        ) {
+            // AVPlayerItem(asset:) automatically loads `duration` before the
+            // item becomes ready. YouTube's fragmented MP4 audio makes that
+            // trigger sparse probes across nearly the whole file. The bridge
+            // already supplies duration, so progressive playback can begin
+            // without putting that metadata scan on the critical path.
+            item = AVPlayerItem(
+                asset: asset,
+                automaticallyLoadedAssetKeys: automaticallyLoadedAssetKeys
+            )
+        } else {
+            item = AVPlayerItem(asset: asset)
+        }
+        let playbackDuration = track.playbackDuration(
+            resolvedDuration: source.duration,
+            mediaDuration: 0
+        )
         if playbackDuration > 0 {
             item.forwardPlaybackEndTime = CMTime(
                 seconds: playbackDuration,
                 preferredTimescale: 600
             )
         }
-        observe(item)
-        player.replaceCurrentItem(with: item)
-        if let automaticRetryPosition {
-            seek(to: automaticRetryPosition)
+        if source.delivery == .progressive {
+            prepareEqualizer(for: item)
         }
+        return PlayerItemBundle(
+            item: item,
+            resourceLoader: resourceLoader,
+            cachedMediaFile: cachedMediaFile,
+            diagnostics: ActivePlaybackDiagnostics(
+                delivery: source.delivery,
+                mimeType: source.mimeType,
+                bitrate: source.bitrate,
+                contentLength: source.contentLength,
+                cachedPrefixByteCount: preparedPlayback.cachedPrefix?.count ?? 0
+            )
+        )
+    }
+
+    static func automaticallyLoadedAssetKeys(
+        for delivery: AudioStream.Delivery
+    ) -> [String]? {
+        delivery == .progressive ? [] : nil
+    }
+
+    @discardableResult
+    private func installAsOnlyPlayerItem(_ item: AVPlayerItem) -> Bool {
+        removeAllPlayerItems()
+        guard player.canInsert(item, after: nil) else {
+            Self.logger.error("AVQueuePlayer rejected a new current item")
+            return false
+        }
+        player.insert(item, after: nil)
+        return true
+    }
+
+    private func removeAllPlayerItems() {
+        cancelEqualizerConversion()
+        equalizerReplacementTimeout?.cancel()
+        equalizerReplacementTimeout = nil
+        equalizerRollbackID = nil
+        equalizerRollbackPosition = nil
+        discardPreparedSuccessor(removeFromPlayer: false)
+        player.removeAllItems()
+    }
+
+    private func discardPreparedSuccessor(removeFromPlayer: Bool = true) {
+        preparedSuccessorObserver?.cancel()
+        preparedSuccessorObserver = nil
+        guard let successor = preparedSuccessor else { return }
+        preparedSuccessor = nil
+        if removeFromPlayer,
+           successor.bundle.item !== player.currentItem,
+           player.items().contains(where: { $0 === successor.bundle.item }) {
+            player.remove(successor.bundle.item)
+        }
+        successor.bundle.resourceLoader?.invalidate()
+    }
+
+    static func canPromotePreparedSuccessor(
+        requestedTrackID: String,
+        preparedTrackID: String,
+        currentTrackID: String?,
+        predecessorTrackID: String,
+        currentQueueIndex: Int?,
+        targetQueueIndex: Int,
+        queueStructureRevision: Int,
+        preparedQueueStructureRevision: Int,
+        playbackCacheGeneration: Int,
+        preparedPlaybackCacheGeneration: Int,
+        itemHasFailed: Bool = false
+    ) -> Bool {
+        !itemHasFailed &&
+            requestedTrackID == preparedTrackID &&
+            currentTrackID == predecessorTrackID &&
+            currentQueueIndex == targetQueueIndex &&
+            queueStructureRevision == preparedQueueStructureRevision &&
+            playbackCacheGeneration == preparedPlaybackCacheGeneration
+    }
+
+    static func estimatedAudibleOutputMilliseconds(
+        firstMediaAdvanceMilliseconds: Double,
+        routeOutputLatencySeconds: Double
+    ) -> Double {
+        let mediaAdvance = firstMediaAdvanceMilliseconds.isFinite
+            ? max(firstMediaAdvanceMilliseconds, 0)
+            : 0
+        let routeLatency = routeOutputLatencySeconds.isFinite
+            ? max(routeOutputLatencySeconds * 1_000, 0)
+            : 0
+        return mediaAdvance + routeLatency
+    }
+
+    private static func bufferedSecondsFromStart(in item: AVPlayerItem) -> Double {
+        item.loadedTimeRanges.reduce(0) { result, value in
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let end = CMTimeRangeGetEnd(range).seconds
+            guard start.isFinite,
+                  end.isFinite,
+                  start <= 0.05 else { return result }
+            return max(result, end)
+        }
+    }
+
+    private func preparedSuccessorIsReadyForImmediatePlayback(
+        _ successor: PreparedSuccessor
+    ) -> Bool {
+        Self.hasImmediatePlaybackReadiness(
+            isReadyToPlay: successor.bundle.item.status == .readyToPlay,
+            bufferedSecondsFromStart: Self.bufferedSecondsFromStart(
+                in: successor.bundle.item
+            )
+        )
+    }
+
+    static func hasImmediatePlaybackReadiness(
+        isReadyToPlay: Bool,
+        bufferedSecondsFromStart: Double
+    ) -> Bool {
+        isReadyToPlay &&
+            bufferedSecondsFromStart.isFinite &&
+            bufferedSecondsFromStart >= 0.5
+    }
+
+    static func canPrepareQueueSuccessor(
+        delivery: AudioStream.Delivery,
+        hasCompleteCachedMedia: Bool,
+        allowsSourceOnlyProgressive: Bool
+    ) -> Bool {
+        delivery == .hls || hasCompleteCachedMedia || allowsSourceOnlyProgressive
+    }
+
+    private func reconcilePreparedSuccessor(
+        allowsSourceOnlyProgressive: Bool = false
+    ) {
+        guard let currentIndex = queue.currentIndex,
+              queue.tracks.indices.contains(currentIndex),
+              queue.tracks.indices.contains(currentIndex + 1),
+              let currentTrack,
+              let currentItem = player.currentItem,
+              let currentDelivery = activePlaybackDiagnostics?.delivery else {
+            discardPreparedSuccessor()
+            return
+        }
+        let nextTrack = queue.tracks[currentIndex + 1]
+        if let successor = preparedSuccessor,
+           let cached = cachedPlaybackSources[nextTrack.id],
+           isUsable(cached),
+           cached.source.url == successor.preparedPlayback.source.url,
+           successor.track.id == nextTrack.id,
+           successor.predecessorTrackID == currentTrack.id,
+           successor.targetQueueIndex == currentIndex + 1,
+           successor.queueStructureRevision == queueStructureRevision,
+           successor.playbackCacheGeneration == playbackCacheGeneration,
+           hasExactPlayerOrder(for: successor) {
+            return
+        }
+        discardPreparedSuccessor()
+
+        guard let preparedPlayback = cachedPlaybackIfUsable(for: nextTrack.id),
+              Self.canPrepareQueueSuccessor(
+                  delivery: preparedPlayback.source.delivery,
+                  hasCompleteCachedMedia: Self.hasCompleteCachedMedia(
+                      cachedByteCount: preparedPlayback.cachedPrefix?.count ?? 0,
+                      contentLength: preparedPlayback.source.contentLength
+                  ),
+                  allowsSourceOnlyProgressive: allowsSourceOnlyProgressive
+              ),
+              preparedPlayback.source.delivery == currentDelivery,
+              player.items().count == 1 else { return }
+
+        let bundle = makePlayerItemBundle(
+            preparedPlayback,
+            for: nextTrack,
+            reportsResourceLoaderFailures: false,
+            onFirstBytes: { origin, byteCount in
+                Task { @MainActor in
+                    Self.logger.info(
+                        "Prepared successor received \(byteCount, privacy: .public) bytes from \(origin.rawValue, privacy: .public)"
+                    )
+                }
+            }
+        )
+        guard player.canInsert(bundle.item, after: currentItem) else {
+            bundle.resourceLoader?.invalidate()
+            return
+        }
+        let enqueuedUptime = ProcessInfo.processInfo.systemUptime
+        preparedSuccessor = PreparedSuccessor(
+            track: nextTrack,
+            predecessorTrackID: currentTrack.id,
+            predecessorItem: currentItem,
+            targetQueueIndex: currentIndex + 1,
+            queueStructureRevision: queueStructureRevision,
+            playbackCacheGeneration: playbackCacheGeneration,
+            preparedPlayback: preparedPlayback,
+            bundle: bundle,
+            enqueuedUptime: enqueuedUptime,
+            readyUptime: bundle.item.status == .readyToPlay
+                ? enqueuedUptime
+                : nil
+        )
+        player.insert(bundle.item, after: currentItem)
+        observePreparedSuccessor(bundle.item, trackID: nextTrack.id)
+        Self.logger.info(
+            "Enqueued prepared successor \(nextTrack.id, privacy: .public)"
+        )
+    }
+
+    private func observePreparedSuccessor(_ item: AVPlayerItem, trackID: String) {
+        preparedSuccessorObserver?.cancel()
+        preparedSuccessorObserver = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] status in
+                Task { @MainActor in
+                    guard let self,
+                          let item,
+                          var successor = self.preparedSuccessor,
+                          successor.track.id == trackID,
+                          successor.bundle.item === item else { return }
+                    switch status {
+                    case .readyToPlay:
+                        if successor.readyUptime == nil {
+                            successor.readyUptime = ProcessInfo.processInfo.systemUptime
+                            self.preparedSuccessor = successor
+                            Self.logger.info(
+                                "Prepared successor ready for \(trackID, privacy: .public)"
+                            )
+                        }
+                    case .failed:
+                        let error = item.error
+                        self.cachedPlaybackSources.removeValue(forKey: trackID)
+                        self.discardPreparedSuccessor()
+                        if self.prefetchTrackID == trackID {
+                            self.prefetchTask?.cancel()
+                            self.prefetchTask = nil
+                            self.prefetchTrackID = nil
+                            self.prefetchTaskID = UUID()
+                        }
+                        if let error {
+                            Self.logger.error(
+                                "Prepared next item failed for \(trackID, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                            )
+                        }
+                        if self.canRunQueuePrefetch {
+                            self.startNextPrefetchIfNeeded()
+                        }
+                    case .unknown:
+                        break
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+    }
+
+    private func promotePreparedSuccessor(
+        to track: Track,
+        selectionUptime: TimeInterval?
+    ) -> Bool {
+        guard let successor = preparedSuccessor,
+              let cached = cachedPlaybackSources[track.id],
+              isUsable(cached),
+              cached.source.url == successor.preparedPlayback.source.url,
+              Self.canPromotePreparedSuccessor(
+                  requestedTrackID: track.id,
+                  preparedTrackID: successor.track.id,
+                  currentTrackID: currentTrack?.id,
+                  predecessorTrackID: successor.predecessorTrackID,
+                  currentQueueIndex: queue.currentIndex,
+                  targetQueueIndex: successor.targetQueueIndex,
+                  queueStructureRevision: queueStructureRevision,
+                  preparedQueueStructureRevision: successor.queueStructureRevision,
+                  playbackCacheGeneration: playbackCacheGeneration,
+                  preparedPlaybackCacheGeneration: successor.playbackCacheGeneration,
+                  itemHasFailed: successor.bundle.item.status == .failed
+              ),
+              hasExactPlayerOrder(for: successor) else {
+            return false
+        }
+
+        // A valid successor may still be parsing or filling its forward
+        // buffer when the user advances. Keep that exact item and resource
+        // loader: rebuilding here throws away every byte and asset key that
+        // AVFoundation has already prepared. The trace below distinguishes a
+        // ready item from an in-progress promotion.
+
+#if os(iOS)
+        cancelAudioSessionActivationRetry(resetAttemptCount: true)
+#endif
+        let preloadState: PlaybackPreloadState = successor.bundle.item.status == .readyToPlay
+            ? .playerItemReady
+            : .playerItemPreparing
+        beginPlaybackLoadTrace(
+            for: track,
+            preloadState: preloadState,
+            isAutomaticRetry: false,
+            selectionUptime: selectionUptime
+        )
+        if var trace = activePlaybackLoadTrace {
+            let source = successor.preparedPlayback.source
+            trace.delivery = source.delivery.rawValue
+            trace.bitrate = source.bitrate > 0 ? source.bitrate : nil
+            trace.sourceClient = source.client
+            trace.sourceCandidateIndex = source.candidateIndex
+            trace.streamGeneration = source.streamGeneration
+            trace.playerFetches = source.playerFetches
+            trace.poEvents = source.poEvents
+            trace.streamCandidates = source.streamCandidates
+            trace.resolutionContext = source.resolutionContext
+            trace.resolutionAgeMilliseconds = max(
+                (ProcessInfo.processInfo.systemUptime - source.diagnosticsCapturedUptime) * 1_000,
+                0
+            )
+            trace.clientPreparationMilliseconds = source.clientPreparationMilliseconds
+            trace.firstCandidateReadyMilliseconds = source.firstCandidateReadyMilliseconds
+            trace.allPlayerRequestsSettledMilliseconds = source.allPlayerRequestsSettledMilliseconds
+            trace.bridgeCompletedMilliseconds = source.bridgeCompletedMilliseconds
+            trace.selectedPlayerCompletedMilliseconds = source.selectedPlayerCompletedMilliseconds
+            trace.selectedCandidateReadyMilliseconds = source.selectedCandidateReadyMilliseconds
+            trace.blockedAfterSelectedPlayerMilliseconds = {
+                guard let completed = source.bridgeCompletedMilliseconds,
+                      let ready = source.selectedPlayerCompletedMilliseconds else { return nil }
+                return max(completed - ready, 0)
+            }()
+            trace.blockedAfterSelectedCandidateMilliseconds = {
+                guard let completed = source.bridgeCompletedMilliseconds,
+                      let ready = source.selectedCandidateReadyMilliseconds else { return nil }
+                return max(completed - ready, 0)
+            }()
+            trace.cachedPrefixByteCount = successor.preparedPlayback.cachedPrefix?.count ?? 0
+            activePlaybackLoadTrace = trace
+        }
+
+        cancelAutomaticPlaybackRetry(resetAttemptCount: true)
+        preparationTask?.cancel()
         preparationTask = nil
+        playbackRequestID = UUID()
+        cancelEqualizerConversion()
+        listeningSeekRequestID = UUID()
+        listeningSession.rebaseline()
+        boundaryWaitingTrackID = nil
+        let oldResourceLoader = activeResourceLoader
+        let oldCachedMediaFile = activeCachedMediaFile
+        player.pause()
+
+        preparedSuccessorObserver?.cancel()
+        preparedSuccessorObserver = nil
+        preparedSuccessor = nil
+        currentTrack = track
+        loadLyricsForCurrentTrackIfNeeded()
+        progress.elapsed = 0
+        resolvedPlaybackDuration = successor.preparedPlayback.source.duration
+        audioQualityLabel = successor.preparedPlayback.source.audioQualityLabel
+        didEmitPlaybackReadyHaptic = false
+        didEmitPlaybackFailureHaptic = false
+        progress.duration = track.playbackDuration(
+            resolvedDuration: resolvedPlaybackDuration,
+            mediaDuration: 0
+        )
+        activePlaybackDiagnostics = successor.bundle.diagnostics
+        activeResourceLoader = successor.bundle.resourceLoader
+        activeCachedMediaFile = successor.bundle.cachedMediaFile
+        activeLoudnessDb = successor.preparedPlayback.source.loudnessDb
+        applyEffectiveVolume()
+        player.automaticallyWaitsToMinimizeStalling =
+            successor.preparedPlayback.source.delivery != .progressive
+        isLoading = true
+        isPlaying = false
+        wantsPlayback = true
+        errorMessage = nil
+#if os(iOS)
+        let activationStartedAt = ProcessInfo.processInfo.systemUptime
+        if activatePlaybackAudioSession() {
+            let session = AVAudioSession.sharedInstance()
+            recordPlaybackLoadStage(
+                "Audio session confirmed for prepared handoff",
+                durationMilliseconds: Self.elapsedMilliseconds(since: activationStartedAt),
+                details: "Route: \(Self.audioOutputsDescription(session.currentRoute.outputs)); reported output latency: \(Self.formatted(max(session.outputLatency * 1_000, 0))) ms; I/O buffer: \(Self.formatted(max(session.ioBufferDuration * 1_000, 0))) ms"
+            )
+        }
+#endif
+        artworkTask?.cancel()
+        artworkTask = nil
+        setNowPlayingArtwork(
+            artworkCache.object(forKey: Self.artworkCacheKey(for: track))
+        )
+        loadNowPlayingArtwork(for: track)
+
+        itemObservers.removeAll()
+        observe(successor.bundle.item)
+        withExtendedLifetime(oldCachedMediaFile) {
+            player.advanceToNextItem()
+        }
+        guard player.currentItem === successor.bundle.item else {
+            oldResourceLoader?.invalidate()
+            successor.bundle.resourceLoader?.invalidate()
+            activeResourceLoader = nil
+            activeCachedMediaFile = nil
+            activePlaybackDiagnostics = nil
+            recordPlaybackLoadStage(
+                "Prepared handoff rebuilt",
+                details: "AVQueuePlayer advanced unexpectedly; reinstalling the already-resolved source"
+            )
+            installPreparedPlayback(
+                successor.preparedPlayback,
+                for: track,
+                automaticRetryPosition: nil
+            )
+            return true
+        }
+        oldResourceLoader?.invalidate()
+        let readyLeadMilliseconds = successor.readyUptime.map {
+            max((ProcessInfo.processInfo.systemUptime - $0) * 1_000, 0)
+        }
+        let preparationLeadMilliseconds = max(
+            (ProcessInfo.processInfo.systemUptime - successor.enqueuedUptime) * 1_000,
+            0
+        )
+        let bufferedSeconds = successor.bundle.item.loadedTimeRanges.first.map {
+            CMTimeRangeGetEnd($0.timeRangeValue).seconds
+        } ?? 0
+        recordPlaybackLoadStage(
+            "Prepared player item promoted",
+            details: [
+                successor.bundle.item.status == .readyToPlay
+                    ? "item was ready"
+                    : "item was still preparing",
+                readyLeadMilliseconds.map {
+                    "ready for \(Self.formatted($0)) ms before selection"
+                },
+                "attached to AVQueuePlayer for \(Self.formatted(preparationLeadMilliseconds)) ms",
+                "buffered \(Self.formatted(bufferedSeconds)) s",
+                successor.bundle.cachedMediaFile == nil
+                    ? nil
+                    : "direct local full cache"
+            ].compactMap { $0 }.joined(separator: "; ")
+        )
         updateNowPlaying()
         requestPlayerPlayback()
+        return true
+    }
+
+    private func hasExactPlayerOrder(for successor: PreparedSuccessor) -> Bool {
+        let items = player.items()
+        return player.currentItem === successor.predecessorItem &&
+            items.count == 2 &&
+            items[0] === successor.predecessorItem &&
+            items[1] === successor.bundle.item
     }
 
     func togglePlayback() {
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
         guard let currentTrack else { return }
-        if wantsPlayback {
+        if wantsPlayback, isPlaying || isLoading {
             creditPlaybackThroughCurrentTimeIfNeeded()
             cancelAutomaticPlaybackRetry(resetAttemptCount: false)
             queueTransitionStartedAt = nil
@@ -586,7 +2043,37 @@ final class PlayerStore: ObservableObject {
             boundaryWaitingTrackID = nil
             player.pause()
             isLoading = false
-        } else if player.currentItem == nil || player.currentItem?.status == .failed {
+            deactivateAudioSessionAfterAbandonedStartup()
+        } else {
+            resumeCurrentPlaybackIntentionally(currentTrack)
+        }
+        updateNowPlaying()
+    }
+
+    func setPlaybackActive(_ shouldPlay: Bool) {
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
+        guard let currentTrack else { return }
+        if shouldPlay {
+            guard !isPlaying, !(wantsPlayback && isLoading) else { return }
+            resumeCurrentPlaybackIntentionally(currentTrack)
+        } else {
+            guard wantsPlayback || isPlaying || isLoading else { return }
+            creditPlaybackThroughCurrentTimeIfNeeded()
+            cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+            queueTransitionStartedAt = nil
+            wantsPlayback = false
+            boundaryWaitingTrackID = nil
+            player.pause()
+            isLoading = false
+            deactivateAudioSessionAfterAbandonedStartup()
+            updateNowPlaying()
+        }
+    }
+
+    private func resumeCurrentPlaybackIntentionally(_ currentTrack: Track) {
+        recoverAudioSessionForExplicitPlaybackIfNeeded()
+        if player.currentItem == nil || player.currentItem?.status == .failed {
             retryPlaybackIntentionally(currentTrack)
         } else if duration > 0,
                   currentPlaybackElapsed() >= max(duration - 0.25, 0) {
@@ -599,25 +2086,771 @@ final class PlayerStore: ObservableObject {
         updateNowPlaying()
     }
 
-    func setPlaybackActive(_ shouldPlay: Bool) {
-        guard currentTrack != nil, shouldPlay != wantsPlayback else { return }
-        togglePlayback()
+    static func volumeNormalizationGain(
+        loudnessDb: Double?,
+        isEnabled: Bool
+    ) -> Double {
+        guard isEnabled,
+              let loudnessDb,
+              loudnessDb.isFinite,
+              loudnessDb > 0 else { return 1 }
+        return min(max(pow(10, -loudnessDb / 20), 0), 1)
+    }
+
+    static func effectivePlaybackVolume(
+        masterVolume: Double,
+        loudnessDb: Double?,
+        normalizationEnabled: Bool
+    ) -> Double {
+        let clampedMasterVolume = min(max(masterVolume, 0), 1)
+        let normalizationGain = volumeNormalizationGain(
+            loudnessDb: loudnessDb,
+            isEnabled: normalizationEnabled
+        )
+        return min(max(clampedMasterVolume * normalizationGain, 0), 1)
+    }
+
+    private func applyEffectiveVolume() {
+        player.volume = Float(Self.effectivePlaybackVolume(
+            masterVolume: volume,
+            loudnessDb: activeLoudnessDb,
+            normalizationEnabled: settings.volumeNormalizationEnabled
+        ))
     }
 
     func setVolume(_ value: Double) {
+        guard acceptsLocalPlaybackCommands else { return }
         let clampedValue = min(max(value, 0), 1)
         volume = clampedValue
-        player.volume = Float(clampedValue)
+        applyEffectiveVolume()
     }
 
     func companionPlaybackSnapshot() -> (elapsed: Double, duration: Double) {
         playbackSnapshot()
     }
 
+    /// A background companion request must not remain armed after iOS reclaims
+    /// its startup window; otherwise stream resolution could resume much later
+    /// and begin unexpected audio.
+    @discardableResult
+    func cancelPendingCompanionPlayback(
+        trackID: String,
+        playbackIntentRevision expectedRevision: UInt64
+    ) -> Bool {
+        guard acceptsLocalPlaybackCommands,
+              isPlaybackIntentCurrent(expectedRevision),
+              currentTrack?.id == trackID,
+              wantsPlayback,
+              !isPlaying else { return false }
+
+        reservePlaybackIntent()
+        disarmPendingPlaybackStartup()
+        return true
+    }
+
+    /// Immediately freezes this device while it is requesting an incoming
+    /// handoff. The existing queue and play intent are retained so a rejected
+    /// request can restore them, but no local audio can overlap the source or
+    /// the incoming restore.
+    func beginIncomingTransfer(transferID: UUID) throws {
+        if let incomingPlaybackBackup {
+            guard incomingPlaybackBackup.transferID == transferID,
+                  incomingRestoreTransferID == nil,
+                  pendingIncomingTransfer == nil else {
+                throw PlaybackTransferError.transferAlreadyInProgress
+            }
+            return
+        }
+        guard outgoingTransfer == nil,
+              incomingRestoreTransferID == nil,
+              pendingIncomingTransfer == nil else {
+            throw PlaybackTransferError.transferAlreadyInProgress
+        }
+
+        reservePlaybackIntent()
+        incomingPlaybackBackup = makeIncomingPlaybackBackup(
+            transferID: transferID
+        )
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        wantsPlayback = false
+        boundaryWaitingTrackID = nil
+        player.pause()
+        isPlaying = false
+        isLoading = false
+        cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+        cancelRecommendationRequest()
+        updateRemoteCommandAvailability()
+        updateNowPlaying()
+    }
+
+    /// Captures the complete queue and exact queue position without changing
+    /// playback. This is suitable for presence updates; an actual takeover
+    /// should use `pauseAndCaptureOutgoingTransfer` for its final snapshot.
+    func transferSnapshot(
+        sessionID: UUID,
+        transferID: UUID = UUID(),
+        sourceDeviceID: String,
+        sourceDeviceName: String,
+        ownershipRevision: Int64
+    ) throws -> PlaybackTransferSnapshot {
+        guard hasLocalPlaybackOwnership else {
+            throw PlaybackTransferError.localOwnershipRequired
+        }
+        guard acceptsLocalPlaybackCommands else {
+            throw PlaybackTransferError.transferAlreadyInProgress
+        }
+        guard ownershipRevision >= localPlaybackOwnershipRevision else {
+            throw PlaybackTransferError.transferIDMismatch
+        }
+        return try makeTransferSnapshot(
+            sessionID: sessionID,
+            transferID: transferID,
+            sourceDeviceID: sourceDeviceID,
+            sourceDeviceName: sourceDeviceName,
+            ownershipRevision: ownershipRevision,
+            shouldResume: wantsPlayback
+        )
+    }
+
+    /// Freezes source playback and returns the final authoritative snapshot.
+    /// The queue and player item remain installed so a failed transfer can be
+    /// rolled back without resolving the stream again.
+    func pauseAndCaptureOutgoingTransfer(
+        sessionID: UUID,
+        transferID: UUID,
+        sourceDeviceID: String,
+        sourceDeviceName: String,
+        ownershipRevision: Int64
+    ) throws -> PlaybackTransferSnapshot {
+        if let outgoingTransfer {
+            guard outgoingTransfer.snapshot.transferID == transferID else {
+                throw PlaybackTransferError.transferAlreadyInProgress
+            }
+            return outgoingTransfer.snapshot
+        }
+        guard incomingRestoreTransferID == nil,
+              pendingIncomingTransfer == nil,
+              incomingPlaybackBackup == nil else {
+            throw PlaybackTransferError.transferAlreadyInProgress
+        }
+        guard hasLocalPlaybackOwnership else {
+            throw PlaybackTransferError.localOwnershipRequired
+        }
+        guard ownershipRevision >= localPlaybackOwnershipRevision else {
+            throw PlaybackTransferError.transferIDMismatch
+        }
+
+        reservePlaybackIntent()
+        let shouldResume = wantsPlayback
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        player.pause()
+        isPlaying = false
+        isLoading = false
+        let snapshot: PlaybackTransferSnapshot
+        do {
+            snapshot = try makeTransferSnapshot(
+                sessionID: sessionID,
+                transferID: transferID,
+                sourceDeviceID: sourceDeviceID,
+                sourceDeviceName: sourceDeviceName,
+                ownershipRevision: ownershipRevision,
+                shouldResume: shouldResume
+            )
+        } catch {
+            if shouldResume {
+                requestPlayerPlayback()
+            }
+            updateNowPlaying()
+            throw error
+        }
+        wantsPlayback = false
+        boundaryWaitingTrackID = nil
+        cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+        outgoingTransfer = OutgoingPlaybackTransfer(
+            snapshot: snapshot,
+            shouldResumeOnRollback: shouldResume
+        )
+        updateNowPlaying()
+        return snapshot
+    }
+
+    /// Resolves the destination's own stream, installs the full queue, and
+    /// completes an exact seek while remaining paused and non-owning.
+    func restoreIncomingTransfer(_ snapshot: PlaybackTransferSnapshot) async throws {
+        try snapshot.validated()
+        guard snapshot.ownershipRevision >= localPlaybackOwnershipRevision else {
+            throw PlaybackTransferError.transferIDMismatch
+        }
+        guard outgoingTransfer == nil,
+              incomingRestoreTransferID == nil,
+              pendingIncomingTransfer == nil,
+              incomingPlaybackBackup == nil
+                || incomingPlaybackBackup?.transferID == snapshot.transferID else {
+            throw PlaybackTransferError.transferAlreadyInProgress
+        }
+
+        try beginIncomingTransfer(transferID: snapshot.transferID)
+        incomingRestoreTransferID = snapshot.transferID
+
+        // `beginIncomingTransfer` already froze the destination at intent time.
+        // Keep enforcing that invariant while its stream is resolved and sought.
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        wantsPlayback = false
+        boundaryWaitingTrackID = nil
+        player.pause()
+        isPlaying = false
+        isLoading = false
+        cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+        cancelRecommendationRequest()
+        setLocalPlaybackOwnership(false, revision: snapshot.ownershipRevision)
+
+        let incomingTrack = snapshot.tracks[snapshot.currentIndex]
+        let cachedPlayback = cachedPlaybackIfUsable(for: incomingTrack.id)
+        beginPlaybackLoadTrace(
+            for: incomingTrack,
+            preloadState: playbackPreloadState(
+                for: incomingTrack.id,
+                cachedPlayback: cachedPlayback
+            ),
+            isAutomaticRetry: false
+        )
+        let loadTraceID = activePlaybackLoadTrace?.id
+        recordPlaybackLoadStage(
+            "Incoming handoff requested",
+            details: "Preparing playback while ownership transfers"
+        )
+        let resolutionStartedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let preparedPlayback = try await resolvePlayback(
+                for: incomingTrack,
+                traceID: loadTraceID
+            )
+            try Task.checkCancellation()
+            guard incomingRestoreTransferID == snapshot.transferID else {
+                throw PlaybackTransferError.transferIDMismatch
+            }
+            recordPlaybackLoadStage(
+                "Playback source available",
+                durationMilliseconds: Self.elapsedMilliseconds(since: resolutionStartedAt),
+                details: "Resolved for incoming handoff"
+            )
+
+            var restoredQueue = PlaybackQueue()
+            try restoredQueue.restore(
+                tracks: snapshot.tracks,
+                currentIndex: snapshot.currentIndex
+            )
+
+            creditPlaybackThroughCurrentTimeIfNeeded()
+            cancelRecommendationRequest()
+            cancelAutomaticPlaybackRetry(resetAttemptCount: true)
+            preparationTask?.cancel()
+            preparationTask = nil
+            playbackRequestID = UUID()
+            listeningSeekRequestID = UUID()
+            boundaryWaitingTrackID = nil
+            player.pause()
+            removeAllPlayerItems()
+            activeResourceLoader = nil
+            activeCachedMediaFile = nil
+            activePlaybackDiagnostics = nil
+            itemObservers.removeAll()
+            installedIncomingTransferID = snapshot.transferID
+
+            queue = restoredQueue
+            queueStructureRevision += 1
+            automixTrackIDs = snapshot.automixTrackIDs
+            homeGeneratedTrackIDs = snapshot.homeGeneratedTrackIDs
+            rotationTrackIDs = snapshot.rotationTrackIDs
+            seenTrackIDs = snapshot.seenTrackIDs
+            clearAutomixSelectionStateWithoutEndingRemoteSession()
+            automixPreferredSeedID = snapshot.preferredAutomixSeedID
+            exhaustedAutomixProfileKey = nil
+            consecutiveAutomixPlaybackFailureCount = 0
+            playbackHabitSessionID = UUID()
+            playbackHabitID = UUID()
+            resolvedPlaybackHabitIDs.removeAll(keepingCapacity: true)
+
+            let track = incomingTrack
+            currentTrack = track
+            wantsPlayback = false
+            isPlaying = false
+            isLoading = true
+            errorMessage = nil
+            progress.elapsed = snapshot.position
+            progress.duration = snapshot.duration
+            listeningSession.begin(trackID: track.id)
+            listeningSession.beginSeek()
+            loadLyricsForCurrentTrackIfNeeded()
+            artworkTask?.cancel()
+            artworkTask = nil
+            setNowPlayingArtwork(
+                artworkCache.object(forKey: Self.artworkCacheKey(for: track))
+            )
+            loadNowPlayingArtwork(for: track)
+            publishQueue()
+
+            installPreparedPlayback(
+                preparedPlayback,
+                for: track,
+                automaticRetryPosition: nil,
+                requestsPlayback: false
+            )
+
+            let installedDuration = track.playbackDuration(
+                resolvedDuration: preparedPlayback.source.duration,
+                mediaDuration: player.currentItem?.duration.seconds ?? 0
+            )
+            let seekPosition = installedDuration > 0
+                ? min(snapshot.position, installedDuration)
+                : snapshot.position
+            let seekFinished = await seekPlayerExactly(to: seekPosition)
+            try Task.checkCancellation()
+            guard incomingRestoreTransferID == snapshot.transferID else {
+                throw PlaybackTransferError.transferIDMismatch
+            }
+            guard seekFinished else {
+                throw PlaybackTransferError.seekFailed
+            }
+
+            listeningSession.endSeek(at: seekPosition)
+            progress.elapsed = seekPosition
+            isLoading = false
+            recordPlaybackLoadStage(
+                "Handoff position ready",
+                details: "Seeked to \(Self.formatted(seekPosition)) seconds"
+            )
+            pendingIncomingTransfer = snapshot
+            incomingRestoreTransferID = nil
+            updateNowPlaying()
+        } catch {
+            recordPlaybackLoadStage(
+                "Incoming handoff failed",
+                details: error.localizedDescription
+            )
+            finishPlaybackLoadTrace(
+                outcome: .failed,
+                failure: error.localizedDescription
+            )
+            let isStillActiveRestore = incomingRestoreTransferID == snapshot.transferID
+            if isStillActiveRestore {
+                incomingRestoreTransferID = nil
+                wantsPlayback = false
+                player.pause()
+                isPlaying = false
+                isLoading = false
+            }
+            throw error
+        }
+    }
+
+    /// Claims local ownership and starts the already-restored item only after
+    /// its exact seek has completed.
+    func commitIncomingTransfer(transferID: UUID) throws {
+        guard let snapshot = pendingIncomingTransfer else {
+            throw PlaybackTransferError.transferNotPrepared
+        }
+        guard snapshot.transferID == transferID else {
+            throw PlaybackTransferError.transferIDMismatch
+        }
+        guard incomingRestoreTransferID == nil else {
+            throw PlaybackTransferError.transferNotPrepared
+        }
+
+        pendingIncomingTransfer = nil
+        discardIncomingPlaybackBackup(transferID: transferID)
+        localPlaybackOwnershipRevision = max(
+            localPlaybackOwnershipRevision,
+            snapshot.ownershipRevision
+        )
+        hasLocalPlaybackOwnership = true
+        updateRemoteCommandAvailability()
+        wantsPlayback = snapshot.shouldResume
+        if snapshot.shouldResume {
+            isLoading = player.currentItem?.status == .unknown
+            requestPlayerPlayback()
+        } else {
+            recordPlaybackLoadStage(
+                "Playback prepared",
+                details: "Transferred playback was paused"
+            )
+            finishPlaybackLoadTrace(outcome: .prepared)
+            player.pause()
+            isPlaying = false
+            isLoading = false
+        }
+        updateNowPlaying()
+    }
+
+    /// Abandons a prepared destination after its ownership claim fails and
+    /// restores the destination's previous queue, player item, and play intent.
+    func rollbackIncomingTransfer(transferID: UUID) {
+        let matchesPreparingTransfer = incomingRestoreTransferID == transferID
+        let matchesPreparedTransfer = pendingIncomingTransfer?.transferID == transferID
+        let matchesBackup = incomingPlaybackBackup?.transferID == transferID
+        guard matchesPreparingTransfer || matchesPreparedTransfer || matchesBackup else { return }
+        reservePlaybackIntent()
+        restoreIncomingPlaybackBackup(transferID: transferID)
+    }
+
+    /// Releases a source transfer after an authoritative outcome where the
+    /// captured play intent must not be restored. This does not prove that the
+    /// intended destination committed, so it deliberately preserves the queue.
+    func finalizeOutgoingTransfer(transferID: UUID) {
+        guard let transfer = outgoingTransfer,
+              transfer.snapshot.transferID == transferID else { return }
+        outgoingTransfer = nil
+        setLocalPlaybackOwnership(
+            false,
+            revision: max(
+                localPlaybackOwnershipRevision,
+                transfer.snapshot.ownershipRevision
+            )
+        )
+    }
+
+    /// Completes a confirmed handoff to its intended destination. Once Cloud
+    /// has committed that ownership change, the source no longer retains a
+    /// duplicate current song or queue.
+    func completeOutgoingHandoff(transferID: UUID) {
+        guard let transfer = outgoingTransfer,
+              transfer.snapshot.transferID == transferID else { return }
+        outgoingTransfer = nil
+        setLocalPlaybackOwnership(
+            false,
+            revision: max(
+                localPlaybackOwnershipRevision,
+                transfer.snapshot.ownershipRevision
+            )
+        )
+        clearTransferredPlaybackAndQueue()
+    }
+
+    /// Moves an already-paused source snapshot to a replacement request without
+    /// restoring playback between the two transactions. The original resume
+    /// intent remains attached to the new request.
+    @discardableResult
+    func retargetOutgoingTransfer(
+        from oldTransferID: UUID,
+        to newTransferID: UUID
+    ) -> Bool {
+        guard let transfer = outgoingTransfer,
+              transfer.snapshot.transferID == oldTransferID else { return false }
+        let old = transfer.snapshot
+        let replacement = PlaybackTransferSnapshot(
+            schemaVersion: old.schemaVersion,
+            sessionID: old.sessionID,
+            transferID: newTransferID,
+            sourceDeviceID: old.sourceDeviceID,
+            sourceDeviceName: old.sourceDeviceName,
+            ownershipRevision: old.ownershipRevision,
+            capturedAt: old.capturedAt,
+            tracks: old.tracks,
+            currentIndex: old.currentIndex,
+            position: old.position,
+            duration: old.duration,
+            shouldResume: transfer.shouldResumeOnRollback,
+            automixTrackIDs: old.automixTrackIDs,
+            homeGeneratedTrackIDs: old.homeGeneratedTrackIDs,
+            rotationTrackIDs: old.rotationTrackIDs,
+            seenTrackIDs: old.seenTrackIDs,
+            preferredAutomixSeedID: old.preferredAutomixSeedID
+        )
+        outgoingTransfer = OutgoingPlaybackTransfer(
+            snapshot: replacement,
+            shouldResumeOnRollback: transfer.shouldResumeOnRollback
+        )
+        return true
+    }
+
+    /// Cancels a source transfer and restores only the intent captured for the
+    /// same transfer ID. A stale acknowledgement cannot resume a newer session.
+    func rollbackOutgoingTransfer(transferID: UUID) {
+        guard let transfer = outgoingTransfer,
+              transfer.snapshot.transferID == transferID else { return }
+        reservePlaybackIntent()
+        let canRestoreOwnership = hasLocalPlaybackOwnership &&
+            localPlaybackOwnershipRevision <= transfer.snapshot.ownershipRevision
+        outgoingTransfer = nil
+        guard canRestoreOwnership else {
+            wantsPlayback = false
+            player.pause()
+            isPlaying = false
+            isLoading = false
+            updateRemoteCommandAvailability()
+            updateNowPlaying()
+            return
+        }
+        localPlaybackOwnershipRevision = max(
+            localPlaybackOwnershipRevision,
+            transfer.snapshot.ownershipRevision
+        )
+        hasLocalPlaybackOwnership = true
+        updateRemoteCommandAvailability()
+        wantsPlayback = transfer.shouldResumeOnRollback
+        if transfer.shouldResumeOnRollback {
+            requestPlayerPlayback()
+        } else {
+            player.pause()
+            isPlaying = false
+            isLoading = false
+        }
+        updateNowPlaying()
+    }
+
+    /// Applies the coordinator's latest Cloud ownership record. Ownership
+    /// controls Handoff publication, not ordinary on-device playback; an actual
+    /// transfer freezes playback in its explicit prepare/restore operations.
+    func setLocalPlaybackOwnership(_ ownsPlayback: Bool, revision: Int64) {
+        guard revision >= 0, revision >= localPlaybackOwnershipRevision else { return }
+        localPlaybackOwnershipRevision = revision
+        hasLocalPlaybackOwnership = ownsPlayback
+        updateRemoteCommandAvailability()
+        updateNowPlaying()
+    }
+
+    /// Fences audio when the coordinator observes this exact Cloud ownership
+    /// epoch move to another device. This is intentionally separate from the
+    /// ordinary ownership setter because a device that was never the session
+    /// owner may still keep an unrelated local queue.
+    func stopForHandoffOwnershipLoss(revision: Int64) {
+        guard revision >= localPlaybackOwnershipRevision else { return }
+        reservePlaybackIntent()
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        wantsPlayback = false
+        boundaryWaitingTrackID = nil
+        player.pause()
+        isPlaying = false
+        isLoading = false
+        cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+        cancelRecommendationRequest()
+        setLocalPlaybackOwnership(false, revision: revision)
+    }
+
+    private func makeIncomingPlaybackBackup(
+        transferID: UUID
+    ) -> IncomingPlaybackBackup {
+        IncomingPlaybackBackup(
+            transferID: transferID,
+            queue: queue,
+            currentTrack: currentTrack,
+            wantsPlayback: wantsPlayback,
+            automixTrackIDs: automixTrackIDs,
+            homeGeneratedTrackIDs: homeGeneratedTrackIDs,
+            rotationTrackIDs: rotationTrackIDs,
+            seenTrackIDs: seenTrackIDs,
+            exhaustedAutomixProfileKey: exhaustedAutomixProfileKey,
+            automixSelectionSession: automixSelectionSession,
+            automixCandidateBuffer: automixCandidateBuffer,
+            automixRemoteSessionID: automixRemoteSessionID,
+            automixRemoteHasContinuation: automixRemoteHasContinuation,
+            automixRemoteNativeRankOffset: automixRemoteNativeRankOffset,
+            automixRemoteContinuationDepthOffset: automixRemoteContinuationDepthOffset,
+            automixSelectionProfileKey: automixSelectionProfileKey,
+            automixPreferredSeedID: automixPreferredSeedID,
+            automixUnproductivePageCount: automixUnproductivePageCount,
+            automixMaximumNativeRank: automixMaximumNativeRank,
+            automixMaximumContinuationDepth: automixMaximumContinuationDepth,
+            automixNearBoundaryRetryTrackID: automixNearBoundaryRetryTrackID,
+            prefetchNearBoundaryRetryKey: prefetchNearBoundaryRetryKey,
+            boundaryWaitingTrackID: boundaryWaitingTrackID,
+            elapsed: progress.elapsed,
+            duration: progress.duration,
+            resolvedPlaybackDuration: resolvedPlaybackDuration,
+            audioQualityLabel: audioQualityLabel,
+            activeLoudnessDb: activeLoudnessDb,
+            errorMessage: errorMessage,
+            playerItem: player.currentItem,
+            resourceLoader: activeResourceLoader,
+            cachedMediaFile: activeCachedMediaFile,
+            diagnostics: activePlaybackDiagnostics,
+            nowPlayingArtwork: nowPlayingArtwork,
+            listeningSession: listeningSession,
+            playbackHabitSessionID: playbackHabitSessionID,
+            playbackHabitID: playbackHabitID,
+            resolvedPlaybackHabitIDs: resolvedPlaybackHabitIDs,
+            queueStructureRevision: queueStructureRevision
+        )
+    }
+
+    private func clearAutomixSelectionStateWithoutEndingRemoteSession() {
+        automixSelectionSession = nil
+        automixCandidateBuffer.removeAll()
+        automixRemoteSessionID = nil
+        automixRemoteHasContinuation = false
+        automixRemoteNativeRankOffset = 0
+        automixRemoteContinuationDepthOffset = 0
+        automixSelectionProfileKey = nil
+        automixUnproductivePageCount = 0
+        automixMaximumNativeRank = 0
+        automixMaximumContinuationDepth = 0
+        automixNearBoundaryRetryTrackID = nil
+        prefetchNearBoundaryRetryKey = nil
+    }
+
+    private func restoreIncomingPlaybackBackup(transferID: UUID) {
+        guard let backup = incomingPlaybackBackup,
+              backup.transferID == transferID else { return }
+
+        recordPlaybackLoadStage(
+            "Incoming handoff cancelled",
+            details: "The previous local playback state was restored"
+        )
+        finishPlaybackLoadTrace(
+            outcome: .cancelled,
+            failure: "Incoming handoff was rolled back."
+        )
+        incomingRestoreTransferID = nil
+        pendingIncomingTransfer = nil
+        cancelRecommendationRequest()
+        preparationTask?.cancel()
+        preparationTask = nil
+        playbackRequestID = UUID()
+        player.pause()
+
+        if installedIncomingTransferID == transferID {
+            removeAllPlayerItems()
+            activeResourceLoader?.invalidate()
+            itemObservers.removeAll()
+            activeResourceLoader = backup.resourceLoader
+            activeCachedMediaFile = backup.cachedMediaFile
+            activePlaybackDiagnostics = backup.diagnostics
+            if let item = backup.playerItem {
+                observe(item)
+                installAsOnlyPlayerItem(item)
+            }
+        }
+
+        queue = backup.queue
+        currentTrack = backup.currentTrack
+        automixTrackIDs = backup.automixTrackIDs
+        homeGeneratedTrackIDs = backup.homeGeneratedTrackIDs
+        rotationTrackIDs = backup.rotationTrackIDs
+        seenTrackIDs = backup.seenTrackIDs
+        exhaustedAutomixProfileKey = backup.exhaustedAutomixProfileKey
+        automixSelectionSession = backup.automixSelectionSession
+        automixCandidateBuffer = backup.automixCandidateBuffer
+        automixRemoteSessionID = backup.automixRemoteSessionID
+        automixRemoteHasContinuation = backup.automixRemoteHasContinuation
+        automixRemoteNativeRankOffset = backup.automixRemoteNativeRankOffset
+        automixRemoteContinuationDepthOffset = backup.automixRemoteContinuationDepthOffset
+        automixSelectionProfileKey = backup.automixSelectionProfileKey
+        automixPreferredSeedID = backup.automixPreferredSeedID
+        automixUnproductivePageCount = backup.automixUnproductivePageCount
+        automixMaximumNativeRank = backup.automixMaximumNativeRank
+        automixMaximumContinuationDepth = backup.automixMaximumContinuationDepth
+        automixNearBoundaryRetryTrackID = backup.automixNearBoundaryRetryTrackID
+        prefetchNearBoundaryRetryKey = backup.prefetchNearBoundaryRetryKey
+        boundaryWaitingTrackID = backup.boundaryWaitingTrackID
+        progress.elapsed = backup.elapsed
+        progress.duration = backup.duration
+        resolvedPlaybackDuration = backup.resolvedPlaybackDuration
+        audioQualityLabel = backup.audioQualityLabel
+        activeLoudnessDb = backup.activeLoudnessDb
+        applyEffectiveVolume()
+        errorMessage = backup.errorMessage
+        setNowPlayingArtwork(backup.nowPlayingArtwork)
+        listeningSession = backup.listeningSession
+        playbackHabitSessionID = backup.playbackHabitSessionID
+        playbackHabitID = backup.playbackHabitID
+        resolvedPlaybackHabitIDs = backup.resolvedPlaybackHabitIDs
+        queueStructureRevision = backup.queueStructureRevision
+
+        incomingPlaybackBackup = nil
+        installedIncomingTransferID = nil
+        wantsPlayback = backup.wantsPlayback && backup.currentTrack != nil
+        isPlaying = false
+        isLoading = wantsPlayback && player.currentItem?.status == .unknown
+        artworkTask?.cancel()
+        artworkTask = nil
+        lyricsLoadTask?.cancel()
+        lyricsLoadTask = nil
+        lyricsLoadTrackID = nil
+        loadLyricsForCurrentTrackIfNeeded()
+        if let currentTrack {
+            loadNowPlayingArtwork(for: currentTrack)
+        }
+        publishQueue()
+        updateRemoteCommandAvailability()
+        if wantsPlayback {
+            requestPlayerPlayback()
+        }
+        updateNowPlaying()
+    }
+
+    private func discardIncomingPlaybackBackup(transferID: UUID) {
+        guard let backup = incomingPlaybackBackup,
+              backup.transferID == transferID else { return }
+        backup.resourceLoader?.invalidate()
+        if let sessionID = backup.automixRemoteSessionID {
+            let youtube = youtube
+            Task { @MainActor in
+                try? await youtube.endAutomixSession(sessionID: sessionID)
+            }
+        }
+        incomingPlaybackBackup = nil
+        installedIncomingTransferID = nil
+    }
+
+    private func makeTransferSnapshot(
+        sessionID: UUID,
+        transferID: UUID,
+        sourceDeviceID: String,
+        sourceDeviceName: String,
+        ownershipRevision: Int64,
+        shouldResume: Bool
+    ) throws -> PlaybackTransferSnapshot {
+        guard let currentIndex = queue.currentIndex,
+              queue.tracks.indices.contains(currentIndex),
+              currentTrack != nil else {
+            throw PlaybackTransferError.noCurrentPlayback
+        }
+        let playback = playbackSnapshot()
+        let snapshot = PlaybackTransferSnapshot(
+            sessionID: sessionID,
+            transferID: transferID,
+            sourceDeviceID: sourceDeviceID,
+            sourceDeviceName: sourceDeviceName,
+            ownershipRevision: ownershipRevision,
+            tracks: queue.tracks,
+            currentIndex: currentIndex,
+            position: playback.elapsed,
+            duration: playback.duration,
+            shouldResume: shouldResume,
+            automixTrackIDs: automixTrackIDs,
+            homeGeneratedTrackIDs: homeGeneratedTrackIDs,
+            rotationTrackIDs: rotationTrackIDs,
+            seenTrackIDs: seenTrackIDs,
+            preferredAutomixSeedID: automixPreferredSeedID
+        )
+        try snapshot.validated()
+        return snapshot
+    }
+
+    private func seekPlayerExactly(to seconds: Double) async -> Bool {
+        await withCheckedContinuation { continuation in
+            player.seek(
+                to: CMTime(seconds: max(seconds, 0), preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: .zero
+            ) { finished in
+                continuation.resume(returning: finished)
+            }
+        }
+    }
+
     func seek(to seconds: Double) {
+        reservePlaybackIntent()
+        performSeek(to: seconds)
+    }
+
+    private func performSeek(to seconds: Double) {
+        guard acceptsLocalPlaybackCommands else { return }
         let target = duration > 0 ? min(max(seconds, 0), duration) : max(seconds, 0)
         let requestID = UUID()
         let trackID = currentTrack?.id
+        let rollbackID = equalizerRollbackID
+        if rollbackID != nil { equalizerRollbackPosition = target }
         creditPlaybackThroughCurrentTimeIfNeeded()
         listeningSeekRequestID = requestID
         listeningSession.beginSeek()
@@ -631,6 +2864,16 @@ final class PlayerStore: ObservableObject {
                       self.listeningSeekRequestID == requestID,
                       self.currentTrack?.id == trackID,
                       self.listeningSession.trackID == trackID else { return }
+                if let rollbackID, self.equalizerRollbackID == rollbackID {
+                    if !finished {
+                        self.failEqualizerRollback(id: rollbackID)
+                        return
+                    }
+                    self.equalizerRollbackID = nil
+                    self.equalizerRollbackPosition = nil
+                    self.equalizerReplacementTimeout?.cancel()
+                    self.equalizerReplacementTimeout = nil
+                }
                 if finished {
                     let currentTime = self.player.currentTime()
                     self.listeningSession.endSeek(at: currentTime.seconds)
@@ -638,17 +2881,24 @@ final class PlayerStore: ObservableObject {
                         at: currentTime,
                         publishesUI: self.shouldPublishPlaybackProgress
                     )
+                    self.playbackPositionDiscontinuityRevision &+= 1
                     self.updateNowPlaying()
                 } else {
                     // A superseded or failed seek must not leave listen tracking
                     // permanently suspended for the rest of the song.
                     self.listeningSession.rebaseline()
                 }
+                if rollbackID != nil {
+                    self.requestPlayerPlayback()
+                } else if finished {
+                    self.reconcileEqualizerPlayback()
+                }
             }
         }
     }
 
     private func retryPlaybackIntentionally(_ track: Track) {
+        recoverAudioSessionForExplicitPlaybackIfNeeded()
         playbackHabitID = UUID()
         resolvedPlaybackHabitIDs.removeAll(keepingCapacity: true)
         consecutiveAutomixPlaybackFailureCount = 0
@@ -658,6 +2908,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func addToQueue(_ track: Track) {
+        guard acceptsLocalPlaybackCommands else { return }
         guard let currentTrack else {
             play(track)
             return
@@ -666,6 +2917,7 @@ final class PlayerStore: ObservableObject {
         let shouldAdvanceFromBoundary = boundaryWaitingTrackID == currentTrack.id && wantsPlayback
         guard queue.enqueue(track, beforeTrackIDs: automixTrackIDs) else { return }
 
+        reservePlaybackIntent()
         queueStructureRevision += 1
         cancelRecommendationRequest()
         resetAutomixSelectionState(clearPreferredSeed: false)
@@ -681,6 +2933,9 @@ final class PlayerStore: ObservableObject {
     }
 
     func playDisplayedQueueTrack(at index: Int) {
+        let selectionUptime = ProcessInfo.processInfo.systemUptime
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
         guard displayedQueueTracks.indices.contains(index),
               currentTrack != nil else { return }
 
@@ -695,11 +2950,21 @@ final class PlayerStore: ObservableObject {
             return
         }
 
+        let selectsPreparedSuccessor = queue.currentIndex.map {
+            queueIndex == $0 + 1
+        } ?? false
         guard let selectedTrack = queue.selectTrack(at: queueIndex) else { return }
-        playQueuedTrack(selectedTrack, intentional: true)
+        playQueuedTrack(
+            selectedTrack,
+            intentional: true,
+            selectionUptime: selectionUptime,
+            preservesPreparedSuccessor: selectsPreparedSuccessor
+        )
     }
 
     func removeDisplayedQueueTracks(at offsets: IndexSet) {
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
         let queueIndices = IndexSet(offsets.compactMap { offset in
             guard displayedQueueTracks.indices.contains(offset) else { return nil }
             let queueIndex = displayedQueueStartIndex + offset
@@ -742,6 +3007,7 @@ final class PlayerStore: ObservableObject {
         exhaustedAutomixProfileKey = nil
         automixTrackIDs.subtract(result.removedTracks.map(\.id))
         homeGeneratedTrackIDs.subtract(result.removedTracks.map(\.id))
+        rotationTrackIDs.subtract(result.removedTracks.map(\.id))
 
         if result.removedCurrent {
             guard let replacement = result.currentTrack else {
@@ -766,7 +3032,8 @@ final class PlayerStore: ObservableObject {
     }
 
     func canReorderDisplayedQueueTrack(at index: Int) -> Bool {
-        guard displayedQueueTracks.indices.contains(index),
+        guard acceptsLocalPlaybackCommands,
+              displayedQueueTracks.indices.contains(index),
               let currentTrackID = currentTrack?.id,
               let currentDisplayedIndex = displayedQueueTracks.firstIndex(where: {
                   $0.id == currentTrackID
@@ -778,8 +3045,10 @@ final class PlayerStore: ObservableObject {
     }
 
     func shuffleUpcomingQueueTracks() {
+        guard acceptsLocalPlaybackCommands else { return }
         guard queue.shuffleUpcoming(excludingTrackIDs: automixTrackIDs) else { return }
 
+        reservePlaybackIntent()
         queueStructureRevision += 1
         cancelRecommendationRequest()
         resetAutomixSelectionState(clearPreferredSeed: false)
@@ -799,29 +3068,68 @@ final class PlayerStore: ObservableObject {
               }),
               canReorderDisplayedQueueTrack(at: sourceDisplayedIndex),
               canReorderDisplayedQueueTrack(at: targetDisplayedIndex),
-              !automixTrackIDs.contains(trackID),
-              !automixTrackIDs.contains(targetTrackID),
+              !automixTrackIDs.contains(targetTrackID) else {
+            return false
+        }
+
+        let destinationDisplayedIndex = targetDisplayedIndex
+            + (targetDisplayedIndex > sourceDisplayedIndex ? 1 : 0)
+        return reorderDisplayedQueueTrack(
+            from: sourceDisplayedIndex,
+            to: destinationDisplayedIndex
+        )
+    }
+
+    /// Moves one displayed, non-Automix upcoming occurrence into an insertion
+    /// slot. The destination follows SwiftUI's collection move convention and
+    /// is measured before the source item is removed.
+    @discardableResult
+    func reorderDisplayedQueueTrack(
+        from sourceDisplayedIndex: Int,
+        to destinationDisplayedIndex: Int
+    ) -> Bool {
+        guard acceptsLocalPlaybackCommands,
+              displayedQueueTracks.indices.contains(sourceDisplayedIndex),
+              canReorderDisplayedQueueTrack(at: sourceDisplayedIndex),
+              !automixTrackIDs.contains(displayedQueueTracks[sourceDisplayedIndex].id),
+              let currentTrackID = currentTrack?.id,
+              let currentDisplayedIndex = displayedQueueTracks.firstIndex(where: {
+                  $0.id == currentTrackID
+              }),
               let currentQueueIndex = queue.currentIndex else {
             return false
         }
 
+        let standardQueueEndIndex = displayedQueueTracks.indices.first(where: { index in
+            index > currentDisplayedIndex
+                && automixTrackIDs.contains(displayedQueueTracks[index].id)
+        }) ?? displayedQueueTracks.endIndex
+        guard destinationDisplayedIndex > currentDisplayedIndex,
+              destinationDisplayedIndex <= standardQueueEndIndex,
+              destinationDisplayedIndex != sourceDisplayedIndex,
+              destinationDisplayedIndex != sourceDisplayedIndex + 1 else {
+            return false
+        }
+
+        let trackID = displayedQueueTracks[sourceDisplayedIndex].id
         let sourceQueueIndex = displayedQueueStartIndex + sourceDisplayedIndex
-        let targetQueueIndex = displayedQueueStartIndex + targetDisplayedIndex
-        guard sourceQueueIndex > currentQueueIndex,
-              targetQueueIndex > currentQueueIndex else {
+        let destinationQueueIndex = displayedQueueStartIndex + destinationDisplayedIndex
+        guard queue.tracks.indices.contains(sourceQueueIndex),
+              queue.tracks[sourceQueueIndex].id == trackID,
+              sourceQueueIndex > currentQueueIndex,
+              destinationQueueIndex > currentQueueIndex,
+              destinationQueueIndex <= queue.tracks.endIndex else {
             return false
         }
 
         let sourceOffset = sourceQueueIndex - currentQueueIndex
-        var destinationOffset = targetQueueIndex - currentQueueIndex
-        if targetQueueIndex > sourceQueueIndex {
-            destinationOffset += 1
-        }
+        let destinationOffset = destinationQueueIndex - currentQueueIndex
         queue.moveCurrentAndUpcoming(
             from: IndexSet(integer: sourceOffset),
             to: destinationOffset
         )
 
+        reservePlaybackIntent()
         queueStructureRevision += 1
         cancelRecommendationRequest()
         resetAutomixSelectionState(clearPreferredSeed: false)
@@ -832,13 +3140,22 @@ final class PlayerStore: ObservableObject {
     }
 
     func next() {
+        let selectionUptime = ProcessInfo.processInfo.systemUptime
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
+        recoverAudioSessionForExplicitPlaybackIfNeeded()
         recordManualDepartureFromCurrentTrack()
         wantsPlayback = true
-        advanceQueue()
+        queueTransitionStartedAt = selectionUptime
+        advanceQueue(selectionUptime: selectionUptime)
     }
 
     func previous() {
+        let selectionUptime = ProcessInfo.processInfo.systemUptime
+        reservePlaybackIntent()
+        guard acceptsLocalPlaybackCommands else { return }
         guard let currentTrack else { return }
+        recoverAudioSessionForExplicitPlaybackIfNeeded()
         boundaryWaitingTrackID = nil
         guard currentPlaybackElapsed() <= 4 else {
             creditPlaybackThroughCurrentTimeIfNeeded()
@@ -853,16 +3170,23 @@ final class PlayerStore: ObservableObject {
             listeningSession.begin(trackID: currentTrack.id)
             recordPlaybackHabit(.intentionalSelection, for: currentTrack)
             seek(to: 0)
+            if wantsPlayback, !isPlaying {
+                requestPlayerPlayback()
+            }
             return
         }
         guard let previousTrack = queue.takePrevious(before: currentTrack) else { return }
-        playQueuedTrack(previousTrack, intentional: true)
+        playQueuedTrack(
+            previousTrack,
+            intentional: true,
+            selectionUptime: selectionUptime
+        )
     }
 
-    private func advanceQueue() {
-        guard wantsPlayback, let currentTrack else { return }
+    private func advanceQueue(selectionUptime: TimeInterval? = nil) {
+        guard acceptsLocalPlaybackCommands, wantsPlayback, let currentTrack else { return }
         if let nextTrack = queue.takeNext(after: currentTrack) {
-            playQueuedTrack(nextTrack)
+            playQueuedTrack(nextTrack, selectionUptime: selectionUptime)
         } else if settings.automixEnabled {
             waitForAutomix(after: currentTrack)
         } else {
@@ -881,15 +3205,23 @@ final class PlayerStore: ObservableObject {
         updateNowPlaying()
     }
 
-    private func playQueuedTrack(_ track: Track, intentional: Bool = false) {
+    private func playQueuedTrack(
+        _ track: Track,
+        intentional: Bool = false,
+        selectionUptime: TimeInterval? = nil,
+        preservesPreparedSuccessor: Bool = false
+    ) {
         creditPlaybackThroughCurrentTimeIfNeeded()
         if intentional {
             recordManualDepartureFromCurrentTrack()
             consecutiveAutomixPlaybackFailureCount = 0
-            queueStructureRevision += 1
+            if !preservesPreparedSuccessor {
+                queueStructureRevision += 1
+            }
             cancelRecommendationRequest()
             resetAutomixSelectionState()
             automixTrackIDs.remove(track.id)
+            homeGeneratedTrackIDs.remove(track.id)
             automixPreferredSeedID = track.id
             exhaustedAutomixProfileKey = nil
         }
@@ -899,7 +3231,16 @@ final class PlayerStore: ObservableObject {
         if intentional {
             recordPlaybackHabit(.intentionalSelection, for: track)
         }
-        startPlayback(track)
+        let promotedPreparedSuccessor = promotePreparedSuccessor(
+            to: track,
+            selectionUptime: selectionUptime
+        )
+        if !promotedPreparedSuccessor {
+            if intentional, preservesPreparedSuccessor {
+                queueStructureRevision += 1
+            }
+            startPlayback(track, selectionUptime: selectionUptime)
+        }
         publishQueue()
         ensureAutomixTail()
     }
@@ -919,7 +3260,9 @@ final class PlayerStore: ObservableObject {
     }
 
     private func ensureAutomixTail() {
-        guard settings.automixEnabled, !displayedQueueTracks.isEmpty else { return }
+        guard acceptsLocalPlaybackCommands,
+              settings.automixEnabled,
+              !displayedQueueTracks.isEmpty else { return }
         let isNeededAtPlaybackBoundary = boundaryWaitingTrackID != nil
         let upcomingTrackCount = queue.currentAndUpcomingTracks.dropFirst().count
         let isNeededForContinuity = wantsPlayback && upcomingTrackCount == 0
@@ -1401,6 +3744,14 @@ final class PlayerStore: ObservableObject {
 
     private func clearPlayback() {
         creditPlaybackThroughCurrentTimeIfNeeded()
+        recordPlaybackLoadStage(
+            "Playback request cancelled",
+            details: "Playback was cleared before startup completed"
+        )
+        finishPlaybackLoadTrace(
+            outcome: .cancelled,
+            failure: "Playback was cleared before startup completed."
+        )
         cancelRecommendationRequest()
         resetAutomixSelectionState()
         cancelAutomaticPlaybackRetry(resetAttemptCount: true)
@@ -1408,14 +3759,15 @@ final class PlayerStore: ObservableObject {
         preparationTask = nil
         playbackRequestID = UUID()
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        removeAllPlayerItems()
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
+        activeCachedMediaFile = nil
         activePlaybackDiagnostics = nil
         itemObservers.removeAll()
         artworkTask?.cancel()
         artworkTask = nil
-        nowPlayingArtwork = nil
+        setNowPlayingArtwork(nil)
         currentTrack = nil
         queueTransitionStartedAt = nil
         progress.elapsed = 0
@@ -1426,10 +3778,25 @@ final class PlayerStore: ObservableObject {
         isPlaying = false
         isLoading = false
         listeningSession.reset()
+        updateRemoteCommandAvailability()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
 #if os(macOS)
         MPNowPlayingInfoCenter.default().playbackState = .stopped
 #endif
+    }
+
+    private func clearTransferredPlaybackAndQueue() {
+        clearPlayback()
+        queue = PlaybackQueue()
+        queueStructureRevision += 1
+        automixTrackIDs.removeAll()
+        homeGeneratedTrackIDs.removeAll()
+        rotationTrackIDs.removeAll()
+        seenTrackIDs.removeAll()
+        exhaustedAutomixProfileKey = nil
+        boundaryWaitingTrackID = nil
+        consecutiveAutomixPlaybackFailureCount = 0
+        publishQueue()
     }
 
     private func configureAudioSession() {
@@ -1451,17 +3818,84 @@ final class PlayerStore: ObservableObject {
     }
 
     private func requestPlayerPlayback() {
-        guard wantsPlayback else { return }
-#if os(iOS)
-        if isAudioSessionInterrupted {
-            playbackRequestedDuringAudioInterruption = true
-            player.play()
+        reconcileEqualizerPlayback()
+        guard acceptsLocalPlaybackCommands, wantsPlayback, !equalizerSwapInProgress else { return }
+        if equalizer.effectiveProfile?.isEnabled == true,
+           let item = player.currentItem,
+           let processing = equalizerItems.object(forKey: item),
+           !processing.isPrepared, !processing.isUnavailable {
             return
         }
+#if os(iOS)
+        guard activatePlaybackAudioSession() else {
+            // AVPlayer can continue rendering even while the audio session is
+            // interrupted. Never issue a play request until iOS allows this
+            // session to become active again.
+            player.pause()
+            isPlaying = false
+            updateNowPlaying()
+            return
+        }
+#endif
+        player.play()
+    }
 
+    /// An interruption-began notification is not guaranteed to have a matching
+    /// end notification. This is especially relevant when a CarPlay route
+    /// disconnect is followed by app suspension. An explicit user
+    /// command is authoritative, so let setActive(true) determine whether a
+    /// real interruption still prevents playback instead of trusting a stale
+    /// in-memory flag forever.
+    private func recoverAudioSessionForExplicitPlaybackIfNeeded() {
+#if os(iOS)
+        guard Self.shouldRecoverAudioSessionForExplicitPlayback(
+            isInterrupted: isAudioSessionInterrupted,
+            isExplicitPlaybackRequest: true
+        ) else { return }
+
+        let reason = audioSessionInterruptionReasonRawValue.map(String.init)
+            ?? "unknown"
+        Self.logger.info(
+            "Explicit playback is reactivating audio after an interruption without a matching end notification; reason=\(reason, privacy: .public)"
+        )
+        isAudioSessionInterrupted = false
+        audioSessionInterruptionReasonRawValue = nil
+        // Preserve this intent in case a genuine interruption-ended
+        // notification arrives after the explicit reactivation attempt.
+        playbackRequestedDuringAudioInterruption = true
+#endif
+    }
+
+    private func deactivateAudioSessionAfterAbandonedStartup() {
+#if os(iOS)
+        cancelAudioSessionActivationRetry(resetAttemptCount: true)
+        playbackRequestedDuringAudioInterruption = false
+        guard !wantsPlayback, !isPlaying else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(
+                false,
+                options: .notifyOthersOnDeactivation
+            )
+        } catch {
+            let nsError = error as NSError
+            Self.logger.info(
+                "Unable to deactivate abandoned startup audio session: domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
+            )
+        }
+#endif
+    }
+
+#if os(iOS)
+    @discardableResult
+    private func activatePlaybackAudioSession() -> Bool {
+        if isAudioSessionInterrupted {
+            playbackRequestedDuringAudioInterruption = true
+            return false
+        }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             cancelAudioSessionActivationRetry(resetAttemptCount: true)
+            return true
         } catch {
             let isFirstFailure = audioSessionActivationRetryCount == 0
             needsAudioSessionActivationRetry = true
@@ -1478,12 +3912,10 @@ final class PlayerStore: ObservableObject {
                     "Audio-session activation retry failed: domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
                 )
             }
+            return false
         }
-#endif
-        player.play()
     }
 
-#if os(iOS)
     private func scheduleAudioSessionActivationRetry() {
         guard wantsPlayback,
               !isAudioSessionInterrupted,
@@ -1516,29 +3948,124 @@ final class PlayerStore: ObservableObject {
     }
 #endif
 
-    private func resolveStream(for videoID: String) async throws -> PlaybackSource {
-        Self.logger.info("Resolving YouTube playback with HLS preference")
+    private func resolveStream(
+        for track: Track,
+        traceID: UUID?,
+        requiredDelivery: AudioStream.Delivery? = nil
+    ) async throws -> PlaybackSource {
+        Self.logger.info("Resolving YouTube playback")
+        let sessionPreparationStartedAt = ProcessInfo.processInfo.systemUptime
         await youtube.prepareForPlayback()
+        recordPlaybackLoadStage(
+            "Playback session prepared",
+            durationMilliseconds: Self.elapsedMilliseconds(
+                since: sessionPreparationStartedAt
+            ),
+            traceID: traceID
+        )
         try Task.checkCancellation()
         var lastError: Error = PlaybackPreparationError.invalidStream
+        var rejectedPlaybackVideoIDs = Set<String>()
 
         // A cold session needs time to finish client/player/attestation setup.
         // Retry once in that same generation so we do not discard the freshly
         // prepared minter and visitor identity. Only then rebuild it once.
         for attempt in 0..<3 {
+            let attemptStartedAt = ProcessInfo.processInfo.systemUptime
             do {
+                let streamLookupStartedAt = ProcessInfo.processInfo.systemUptime
                 let resolution = try await youtube.streams(
-                    for: videoID,
-                    forceRefresh: attempt == 2
+                    for: track,
+                    forceRefresh: attempt == 2,
+                    excludingPlaybackVideoIDs: rejectedPlaybackVideoIDs
                 )
+                recordPlaybackLoadStage(
+                    "Stream candidates resolved",
+                    durationMilliseconds: Self.elapsedMilliseconds(
+                        since: streamLookupStartedAt
+                    ),
+                    details: "Attempt \(attempt + 1)",
+                    traceID: traceID
+                )
+                if let resolvedVideoID = resolution.resolvedVideoID,
+                   resolvedVideoID != track.id {
+                    recordPlaybackLoadStage(
+                        "Unavailable catalog source replaced",
+                        details: "\(track.id) → \(resolvedVideoID)",
+                        traceID: traceID
+                    )
+                }
                 resolution.diagnostics?.logMessages.forEach {
                     Self.logger.info("InnerTube playback diagnostic: \($0, privacy: .public)")
                 }
-                return try await playableSource(from: resolution.streams)
+                let validationStartedAt = ProcessInfo.processInfo.systemUptime
+                do {
+                    let source = try await playableSource(
+                        from: resolution.streams,
+                        diagnostics: resolution.diagnostics,
+                        resolutionContext: "foreground selection",
+                        traceID: traceID,
+                        preferredDelivery: requiredDelivery
+                    )
+                    if let resolvedVideoID = resolution.resolvedVideoID,
+                       resolvedVideoID != track.id {
+                        do {
+                            try await youtube.confirmPlaybackAlias(
+                                originalVideoID: track.id,
+                                resolvedVideoID: resolvedVideoID
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            Self.logger.info(
+                                "Unable to cache validated playback replacement: \(error.localizedDescription, privacy: .public)"
+                            )
+                        }
+                    }
+                    recordPlaybackLoadStage(
+                        "Stream validated",
+                        durationMilliseconds: Self.elapsedMilliseconds(
+                            since: validationStartedAt
+                        ),
+                        details: "Candidate #\(source.candidateIndex): \(source.client) \(source.delivery.rawValue)",
+                        traceID: traceID
+                    )
+                    return source
+                } catch {
+                    if let resolvedVideoID = resolution.resolvedVideoID,
+                       resolvedVideoID != track.id {
+                        rejectedPlaybackVideoIDs.insert(resolvedVideoID)
+                    }
+                    recordPlaybackLoadStage(
+                        "Stream validation failed",
+                        durationMilliseconds: Self.elapsedMilliseconds(
+                            since: validationStartedAt
+                        ),
+                        details: "Attempt \(attempt + 1): \(error.localizedDescription)",
+                        traceID: traceID
+                    )
+                    throw error
+                }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                recordPlaybackLoadStage(
+                    "Stream attempt failed",
+                    durationMilliseconds: Self.elapsedMilliseconds(
+                        since: attemptStartedAt
+                    ),
+                    details: "Attempt \(attempt + 1): \(error.localizedDescription)",
+                    traceID: traceID
+                )
                 lastError = error
+                if Self.isTerminalPlaybackResolutionError(error) {
+                    recordPlaybackLoadStage(
+                        "Terminal stream failure",
+                        details: "Unavailable catalog video; retries skipped",
+                        traceID: traceID
+                    )
+                    break
+                }
                 guard attempt < 2 else { break }
                 if attempt == 0 {
                     Self.logger.error("All YouTube stream candidates failed; retrying once in the prepared session: \(error.localizedDescription, privacy: .public)")
@@ -1551,10 +4078,18 @@ final class PlayerStore: ObservableObject {
                     message: attempt == 0
                         ? "All stream candidates failed; retrying."
                         : "The prepared playback session failed; rebuilding it.",
-                    details: "Track ID: \(videoID); attempt: \(attempt + 1)"
+                    details: "Track ID: \(track.id); attempt: \(attempt + 1)"
                 )
                 do {
+                    let retryDelayStartedAt = ProcessInfo.processInfo.systemUptime
                     try await Task.sleep(nanoseconds: 500_000_000)
+                    recordPlaybackLoadStage(
+                        "Stream retry delay",
+                        durationMilliseconds: Self.elapsedMilliseconds(
+                            since: retryDelayStartedAt
+                        ),
+                        traceID: traceID
+                    )
                 } catch {
                     throw CancellationError()
                 }
@@ -1563,22 +4098,33 @@ final class PlayerStore: ObservableObject {
         throw lastError
     }
 
-    private func cachedPlaybackIfUsable(for videoID: String) -> PreparedPlayback? {
-        guard let cached = cachedPlaybackSources[videoID], isUsable(cached) else {
+    private func cachedPlaybackIfUsable(
+        for videoID: String,
+        requiredDelivery: AudioStream.Delivery? = nil
+    ) -> PreparedPlayback? {
+        let delivery = requiredDelivery ?? (equalizer.effectiveProfile?.isEnabled == true ? .progressive : nil)
+        guard let cached = cachedPlaybackSources[videoID], isUsable(cached),
+              delivery == nil || cached.source.delivery == delivery else {
             return nil
         }
         return PreparedPlayback(
             source: cached.source,
-            cachedPrefix: cached.cachedPrefix
+            cachedPrefix: cached.cachedPrefix,
+            cachedMediaFile: cached.cachedMediaFile
         )
     }
 
-    private func resolvePlayback(for videoID: String) async throws -> PreparedPlayback {
-        if let cachedPlayback = cachedPlaybackIfUsable(for: videoID) {
+    private func resolvePlayback(
+        for track: Track,
+        traceID: UUID?,
+        requiredDelivery: AudioStream.Delivery? = nil
+    ) async throws -> PreparedPlayback {
+        let videoID = track.id
+        if let cachedPlayback = cachedPlaybackIfUsable(for: videoID, requiredDelivery: requiredDelivery) {
             return cachedPlayback
         }
 
-        if cachedPlaybackSources[videoID] != nil {
+        if let cached = cachedPlaybackSources[videoID], !isUsable(cached) {
             cachedPlaybackSources.removeValue(forKey: videoID)
             prefetchAttemptedTrackIDs.remove(videoID)
             await prefixCache.remove(videoID)
@@ -1596,11 +4142,17 @@ final class PlayerStore: ObservableObject {
             do {
                 let source = try await inFlight.task.value
                 try Task.checkCancellation()
-                if playbackCacheGeneration == inFlight.generation {
-                    if let cachedPlayback = cachedPlaybackIfUsable(for: videoID) {
+                let delivery = requiredDelivery ?? (equalizer.effectiveProfile?.isEnabled == true ? .progressive : nil)
+                if playbackCacheGeneration == inFlight.generation,
+                   delivery == nil || source.delivery == delivery {
+                    if let cachedPlayback = cachedPlaybackIfUsable(for: videoID, requiredDelivery: requiredDelivery) {
                         return cachedPlayback
                     }
-                    return PreparedPlayback(source: source, cachedPrefix: nil)
+                    return PreparedPlayback(
+                        source: source,
+                        cachedPrefix: nil,
+                        cachedMediaFile: nil
+                    )
                 }
                 Self.logger.info(
                     "Discarding adopted queue source after audio-quality generation changed"
@@ -1623,8 +4175,9 @@ final class PlayerStore: ObservableObject {
         }
 
         return PreparedPlayback(
-            source: try await resolveStream(for: videoID),
-            cachedPrefix: nil
+            source: try await resolveStream(for: track, traceID: traceID, requiredDelivery: requiredDelivery),
+            cachedPrefix: nil,
+            cachedMediaFile: nil
         )
     }
 
@@ -1632,9 +4185,15 @@ final class PlayerStore: ObservableObject {
         prefixCacheRevision += 1
         let cacheRevision = prefixCacheRevision
         guard queue.currentIndex != nil else {
+            discardPreparedSuccessor()
             prefetchTracks = []
             prefetchAttemptedTrackIDs.removeAll()
+            artworkPrefetchAttemptedTrackIDs.removeAll()
+            artworkPrefetchTask?.cancel()
+            artworkPrefetchTask = nil
+            artworkPrefetchTaskID = UUID()
             cachedPlaybackSources.removeAll()
+            queuePreloadProfiles.removeAll()
             cancelPrefetchIfNeeded(
                 keepingPrefixesFor: [],
                 keepingSourcesFor: []
@@ -1646,27 +4205,27 @@ final class PlayerStore: ObservableObject {
             return
         }
 
-        let activeWindow = queue.currentAndUpcomingTracks.prefix(
-            Self.maximumPrefetchedTrackCount + 1
+        let currentAndUpcomingTracks = queue.currentAndUpcomingTracks
+        let current = currentAndUpcomingTracks.prefix(1)
+        prefetchTracks = Self.queuePrefetchCandidates(
+            from: currentAndUpcomingTracks,
+            automixTrackIDs: automixTrackIDs,
+            maximumAutomixCount: Self.maximumPrefetchedAutomixTrackCount
         )
-        let upcoming = activeWindow.dropFirst().prefix(
-            Self.maximumPrefetchedTrackCount
-        )
-        let current = activeWindow.prefix(1)
-        var seenIDs = Set<String>()
-        prefetchTracks = upcoming.filter {
-            seenIDs.insert($0.id).inserted
-        }
 
         let prefetchedTrackIDs = Set(prefetchTracks.map(\.id))
         let retainedTrackIDs = prefetchedTrackIDs.union(current.map(\.id))
         prefetchAttemptedTrackIDs.formIntersection(prefetchedTrackIDs)
+        artworkPrefetchAttemptedTrackIDs.formIntersection(prefetchedTrackIDs)
         let staleTrackIDs = cachedPlaybackSources.compactMap { trackID, cached in
             !retainedTrackIDs.contains(trackID) || !isUsable(cached) ? trackID : nil
         }
         for trackID in staleTrackIDs {
             cachedPlaybackSources.removeValue(forKey: trackID)
             prefetchAttemptedTrackIDs.remove(trackID)
+        }
+        queuePreloadProfiles = queuePreloadProfiles.filter {
+            retainedTrackIDs.contains($0.key)
         }
         Task {
             await prefixCache.retain(
@@ -1682,6 +4241,7 @@ final class PlayerStore: ObservableObject {
             keepingPrefixesFor: prefetchedTrackIDs,
             keepingSourcesFor: retainedTrackIDs
         )
+        reconcilePreparedSuccessor()
         startSpeculativePrefetchIfNeeded()
     }
 
@@ -1722,6 +4282,7 @@ final class PlayerStore: ObservableObject {
         Self.logger.info("Starting queue source prefetch for \(track.id, privacy: .public)")
         prefetchTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            defer { finishQueuePrefetchTaskIfCurrent(taskID: taskID) }
             do {
                 let source = try await sourceTask.value
                 try Task.checkCancellation()
@@ -1733,13 +4294,52 @@ final class PlayerStore: ObservableObject {
                     return
                 }
                 guard source.delivery == .progressive else {
+                    reconcilePreparedSuccessor()
+                    if var profile = queuePreloadProfiles[track.id] {
+                        profile.totalMilliseconds = Self.elapsedMilliseconds(
+                            since: profile.startedUptime
+                        )
+                        queuePreloadProfiles[track.id] = profile
+                    }
                     Self.logger.info(
                         "Queue source ready for \(track.id, privacy: .public) via HLS; byte-prefix warming is not applicable"
                     )
                     return
                 }
 
-                let prefix = try await prefetchPrefix(for: track, source: source)
+                if let successor = preparedSuccessor,
+                   successor.track.id == track.id,
+                   preparedSuccessorIsReadyForImmediatePlayback(successor) {
+                    if var profile = queuePreloadProfiles[track.id] {
+                        profile.totalMilliseconds = Self.elapsedMilliseconds(
+                            since: profile.startedUptime
+                        )
+                        queuePreloadProfiles[track.id] = profile
+                    }
+                    Self.logger.info(
+                        "Queue player item ready for \(track.id, privacy: .public); skipping duplicate prefix download"
+                    )
+                    return
+                }
+
+                let prefixStartedAt = ProcessInfo.processInfo.systemUptime
+                let existingPrefix = cachedPlaybackSources[track.id].flatMap { cached -> Data? in
+                    guard cached.source.url == source.url,
+                          let prefix = cached.cachedPrefix,
+                          !prefix.isEmpty else {
+                        return nil
+                    }
+                    return prefix
+                }
+                let prefix: Data
+                if let existingPrefix {
+                    prefix = existingPrefix
+                    Self.logger.info(
+                        "Reusing \(prefix.count, privacy: .public) cached queue bytes for \(track.id, privacy: .public)"
+                    )
+                } else {
+                    prefix = try await prefetchPrefix(for: track, source: source)
+                }
                 try Task.checkCancellation()
                 guard prefetchTracks.contains(where: { $0.id == track.id }),
                       let cached = cachedPlaybackSources[track.id],
@@ -1750,34 +4350,107 @@ final class PlayerStore: ObservableObject {
                 cachedPlaybackSources[track.id] = CachedPlaybackSource(
                     source: source,
                     cachedAt: cached.cachedAt,
-                    cachedPrefix: prefix
+                    cachedPrefix: prefix,
+                    cachedMediaFile: cached.cachedMediaFile
                 )
+                if var profile = queuePreloadProfiles[track.id] {
+                    profile.prefixFetchMilliseconds = existingPrefix == nil
+                        ? Self.elapsedMilliseconds(since: prefixStartedAt)
+                        : 0
+                    profile.totalMilliseconds = Self.elapsedMilliseconds(
+                        since: profile.startedUptime
+                    )
+                    profile.prefixByteCount = prefix.count
+                    queuePreloadProfiles[track.id] = profile
+                }
                 Self.logger.info(
                     "Queue prefix ready for \(track.id, privacy: .public): \(prefix.count, privacy: .public) bytes"
+                )
+
+                // AVQueuePlayer may probe a non-current progressive item, but
+                // it does not guarantee or advertise ready/buffered state before
+                // promotion. Keep the prefix available for an early skip, then
+                // finish each upcoming track in the background so later queue
+                // selections can be satisfied entirely from local bytes.
+                let mediaFetchStartedAt = ProcessInfo.processInfo.systemUptime
+                let media = try await prefetchCompleteMedia(
+                    prefix: prefix,
+                    for: track,
+                    source: source
+                )
+                try Task.checkCancellation()
+                guard prefetchTracks.contains(where: { $0.id == track.id }),
+                      let prefetched = cachedPlaybackSources[track.id],
+                      prefetched.source.url == source.url else {
+                    await prefixCache.remove(track.id)
+                    return
+                }
+                cachedPlaybackSources[track.id] = CachedPlaybackSource(
+                    source: source,
+                    cachedAt: prefetched.cachedAt,
+                    cachedPrefix: media.data,
+                    cachedMediaFile: media.file
+                )
+                if let successor = preparedSuccessor,
+                   successor.track.id == track.id,
+                   !preparedSuccessorIsReadyForImmediatePlayback(successor),
+                   (successor.preparedPlayback.cachedPrefix?.count ?? 0) < media.data.count {
+                    discardPreparedSuccessor()
+                }
+                reconcilePreparedSuccessor()
+                if var profile = queuePreloadProfiles[track.id] {
+                    profile.mediaFetchMilliseconds = Self.elapsedMilliseconds(
+                        since: mediaFetchStartedAt
+                    )
+                    profile.totalMilliseconds = Self.elapsedMilliseconds(
+                        since: profile.startedUptime
+                    )
+                    profile.mediaByteCount = media.data.count
+                    queuePreloadProfiles[track.id] = profile
+                }
+                Self.logger.info(
+                    "Full queue media ready for \(track.id, privacy: .public): \(media.data.count, privacy: .public) bytes"
                 )
             } catch is CancellationError {
                 // Queue warming is best-effort and cancellation is expected
                 // after queue edits or when the track becomes current.
             } catch {
+                // Source validation may have succeeded even when optional
+                // prefix warming failed. Preserve that work by preparing a
+                // source-only successor instead of waiting for selection to
+                // construct a brand-new item.
+                if prefetchTracks.contains(where: { $0.id == track.id }) {
+                    reconcilePreparedSuccessor(allowsSourceOnlyProgressive: true)
+                }
+                if var profile = queuePreloadProfiles[track.id] {
+                    profile.totalMilliseconds = Self.elapsedMilliseconds(
+                        since: profile.startedUptime
+                    )
+                    profile.failure = error.localizedDescription
+                    queuePreloadProfiles[track.id] = profile
+                }
                 AppErrorReporter.record(
                     error,
                     source: "Playback Prefetch",
-                    message: "Unable to prefetch the next track.",
+                    message: "Unable to prefetch a queued track.",
                     details: "Track ID: \(track.id)"
                 )
                 // Queue warming is best-effort and must never affect playback.
             }
 
-            guard prefetchTaskID == taskID else { return }
-            prefetchTask = nil
-            prefetchTrackID = nil
-            guard canRunQueuePrefetch else { return }
-            startNextPrefetchIfNeeded()
         }
     }
 
+    private func finishQueuePrefetchTaskIfCurrent(taskID: UUID) {
+        guard prefetchTaskID == taskID else { return }
+        prefetchTask = nil
+        prefetchTrackID = nil
+        guard canRunQueuePrefetch else { return }
+        startNextPrefetchIfNeeded()
+    }
+
     private var canRunQueuePrefetch: Bool {
-        Self.allowsQueuePrefetch(
+        acceptsLocalPlaybackCommands && Self.allowsQueuePrefetch(
             playbackIsReady: player.currentItem?.status == .readyToPlay,
             playbackIsPlaying: player.timeControlStatus == .playing
         )
@@ -1795,7 +4468,53 @@ final class PlayerStore: ObservableObject {
             canRunQueuePrefetch ? prefetchTracks : []
         )
         guard canRunQueuePrefetch else { return }
+        startArtworkPrefetchIfNeeded()
         startNextPrefetchIfNeeded()
+    }
+
+    private func startArtworkPrefetchIfNeeded() {
+        guard artworkPrefetchTask == nil else { return }
+        let candidates = prefetchTracks
+            .prefix(Self.maximumPrefetchedArtworkCount)
+            .filter {
+                artworkCache.object(forKey: Self.artworkCacheKey(for: $0)) == nil &&
+                    !artworkPrefetchAttemptedTrackIDs.contains($0.id)
+            }
+        guard !candidates.isEmpty else { return }
+
+        artworkPrefetchAttemptedTrackIDs.formUnion(candidates.map(\.id))
+        let taskID = UUID()
+        artworkPrefetchTaskID = taskID
+        artworkPrefetchTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            for track in candidates {
+                guard !Task.isCancelled,
+                      prefetchTracks.contains(where: { $0.id == track.id }) else {
+                    break
+                }
+                guard let artwork = await downloadNowPlayingArtwork(
+                    for: track,
+                    reportsErrors: false
+                ) else {
+                    continue
+                }
+                guard !Task.isCancelled,
+                      prefetchTracks.contains(where: { $0.id == track.id }) ||
+                        currentTrack?.id == track.id else {
+                    break
+                }
+                artworkCache.setObject(
+                    artwork,
+                    forKey: Self.artworkCacheKey(for: track)
+                )
+                if currentTrack?.id == track.id, nowPlayingArtwork == nil {
+                    setNowPlayingArtwork(artwork)
+                    updateNowPlaying()
+                }
+            }
+            guard artworkPrefetchTaskID == taskID else { return }
+            artworkPrefetchTask = nil
+        }
     }
 
     private func playbackSourceResolutionTask(
@@ -1814,11 +4533,33 @@ final class PlayerStore: ObservableObject {
         inFlightPlaybackSources.removeValue(forKey: track.id)?.task.cancel()
         let taskID = UUID()
         let generation = playbackCacheGeneration
+        let preloadProfileID = UUID()
+        let preloadStartedAt = ProcessInfo.processInfo.systemUptime
+        queuePreloadProfiles[track.id] = QueuePreloadProfile(
+            id: preloadProfileID,
+            startedUptime: preloadStartedAt
+        )
         let task = Task(priority: .utility) { [weak self] () throws -> PlaybackSource in
             guard let self else { throw CancellationError() }
+            let sessionPreparationStartedAt = ProcessInfo.processInfo.systemUptime
             await youtube.prepareForPlayback()
+            if var profile = queuePreloadProfiles[track.id],
+               profile.id == preloadProfileID {
+                profile.sessionPreparationMilliseconds = Self.elapsedMilliseconds(
+                    since: sessionPreparationStartedAt
+                )
+                queuePreloadProfiles[track.id] = profile
+            }
             try Task.checkCancellation()
-            let resolution = try await youtube.streams(for: track.id)
+            let streamLookupStartedAt = ProcessInfo.processInfo.systemUptime
+            let resolution = try await youtube.streams(for: track)
+            if var profile = queuePreloadProfiles[track.id],
+               profile.id == preloadProfileID {
+                profile.streamLookupMilliseconds = Self.elapsedMilliseconds(
+                    since: streamLookupStartedAt
+                )
+                queuePreloadProfiles[track.id] = profile
+            }
             try Task.checkCancellation()
             if let details = Self.queuePrefetchFailureDetails(
                 from: resolution.diagnostics,
@@ -1831,9 +4572,12 @@ final class PlayerStore: ObservableObject {
                 )
             }
             let source: PlaybackSource
+            let validationStartedAt = ProcessInfo.processInfo.systemUptime
             do {
                 source = try await playableSource(
                     from: resolution.streams,
+                    diagnostics: resolution.diagnostics,
+                    resolutionContext: "queue preload",
                     preferredDelivery: .progressive
                 )
             } catch is CancellationError {
@@ -1851,7 +4595,18 @@ final class PlayerStore: ObservableObject {
                     message: "Progressive queue preloading failed; trying the HLS fallback.",
                     details: "Track ID: \(track.id)"
                 )
-                source = try await playableSource(from: resolution.streams)
+                source = try await playableSource(
+                    from: resolution.streams,
+                    diagnostics: resolution.diagnostics,
+                    resolutionContext: "queue preload"
+                )
+            }
+            if var profile = queuePreloadProfiles[track.id],
+               profile.id == preloadProfileID {
+                profile.streamValidationMilliseconds = Self.elapsedMilliseconds(
+                    since: validationStartedAt
+                )
+                queuePreloadProfiles[track.id] = profile
             }
             try Task.checkCancellation()
             guard playbackCacheGeneration == generation,
@@ -1866,8 +4621,18 @@ final class PlayerStore: ObservableObject {
             cachedPlaybackSources[track.id] = CachedPlaybackSource(
                 source: source,
                 cachedAt: Date(),
-                cachedPrefix: nil
+                cachedPrefix: nil,
+                cachedMediaFile: nil
             )
+            if var profile = queuePreloadProfiles[track.id],
+               profile.id == preloadProfileID {
+                profile.sourceResolutionMilliseconds = Self.elapsedMilliseconds(
+                    since: preloadStartedAt
+                )
+                profile.delivery = source.delivery.rawValue
+                profile.totalMilliseconds = profile.sourceResolutionMilliseconds
+                queuePreloadProfiles[track.id] = profile
+            }
             Self.logger.info(
                 "Validated queue source ready for \(track.id, privacy: .public)"
             )
@@ -1924,15 +4689,45 @@ final class PlayerStore: ObservableObject {
         }
         return Self.isQueuePlaybackFullyWarmed(
             delivery: cached.source.delivery,
-            hasCachedPrefix: cached.cachedPrefix != nil
+            cachedByteCount: cached.cachedPrefix?.count ?? 0,
+            contentLength: cached.source.contentLength
         )
     }
 
     static func isQueuePlaybackFullyWarmed(
         delivery: AudioStream.Delivery,
-        hasCachedPrefix: Bool
+        cachedByteCount: Int,
+        contentLength: Int64
     ) -> Bool {
-        delivery == .hls || hasCachedPrefix
+        delivery == .hls || hasCompleteCachedMedia(
+            cachedByteCount: cachedByteCount,
+            contentLength: contentLength
+        )
+    }
+
+    static func hasCompleteCachedMedia(
+        cachedByteCount: Int,
+        contentLength: Int64
+    ) -> Bool {
+        guard cachedByteCount >= 0,
+              contentLength > 0,
+              let expectedByteCount = Int(exactly: contentLength) else {
+            return false
+        }
+        return cachedByteCount >= expectedByteCount
+    }
+
+    static func shouldUseLocalCachedMediaFile(
+        delivery: AudioStream.Delivery,
+        cachedFileByteCount: Int,
+        contentLength: Int64,
+        fileExists: Bool
+    ) -> Bool {
+        guard delivery == .progressive,
+              fileExists,
+              let expectedByteCount = Int(exactly: contentLength),
+              expectedByteCount > 0 else { return false }
+        return cachedFileByteCount == expectedByteCount
     }
 
     static func retainsPrefetchedSource(
@@ -1943,6 +4738,27 @@ final class PlayerStore: ObservableObject {
         trackID == currentTrackID || upcomingTrackIDs.contains(trackID)
     }
 
+    static func queuePrefetchCandidates(
+        from currentAndUpcomingTracks: [Track],
+        automixTrackIDs: Set<String> = [],
+        maximumAutomixCount: Int = 5
+    ) -> [Track] {
+        var seenIDs = Set<String>()
+        var prefetchedAutomixCount = 0
+        var candidates: [Track] = []
+        let automixLimit = max(maximumAutomixCount, 0)
+
+        for track in currentAndUpcomingTracks.dropFirst() {
+            guard seenIDs.insert(track.id).inserted else { continue }
+            if automixTrackIDs.contains(track.id) {
+                guard prefetchedAutomixCount < automixLimit else { continue }
+                prefetchedAutomixCount += 1
+            }
+            candidates.append(track)
+        }
+        return candidates
+    }
+
     private func prefetchPrefix(
         for track: Track,
         source: PlaybackSource
@@ -1950,7 +4766,7 @@ final class PlayerStore: ObservableObject {
         let byteCount = Self.prefixByteCount(for: source)
         guard byteCount > 0 else { throw PlaybackPreparationError.invalidStream }
 
-        let (data, response) = try await probeRange(
+        let (data, response, _) = try await probeRange(
             url: source.url,
             headers: source.headers,
             start: 0,
@@ -1974,13 +4790,75 @@ final class PlayerStore: ObservableObject {
         return data
     }
 
+    private func prefetchCompleteMedia(
+        prefix: Data,
+        for track: Track,
+        source: PlaybackSource
+    ) async throws -> PlaybackPrefixCache.Resource {
+        guard let contentLength = Int(exactly: source.contentLength),
+              contentLength > 0,
+              prefix.count <= contentLength else {
+            throw PlaybackPreparationError.invalidStream
+        }
+
+        var media = Data(capacity: contentLength)
+        media.append(prefix)
+        var offset = Int64(prefix.count)
+        while offset < source.contentLength {
+            try Task.checkCancellation()
+            guard prefetchTracks.contains(where: { $0.id == track.id }) else {
+                throw CancellationError()
+            }
+            let end = min(
+                offset + Self.queuePreloadNetworkChunkByteCount - 1,
+                source.contentLength - 1
+            )
+            let (chunk, response, _) = try await probeRange(
+                url: source.url,
+                headers: source.headers,
+                start: offset,
+                end: end
+            )
+            try Task.checkCancellation()
+            guard response.statusCode == 206,
+                  Self.response(response, exactlyCovers: offset...end),
+                  chunk.count == Int(end - offset + 1) else {
+                throw PlaybackPreparationError.invalidStream
+            }
+            media.append(chunk)
+            offset = end + 1
+        }
+        guard media.count == contentLength else {
+            throw PlaybackPreparationError.invalidStream
+        }
+        try await prefixCache.store(
+            media,
+            for: track.id,
+            sourceURL: source.url,
+            fileExtension: "m4a"
+        )
+        guard prefetchTracks.contains(where: { $0.id == track.id }) else {
+            await prefixCache.remove(track.id)
+            throw CancellationError()
+        }
+        guard let storedMedia = await prefixCache.resource(
+            for: track.id,
+            sourceURL: source.url
+        ), storedMedia.data.count == contentLength,
+           storedMedia.file.byteCount == contentLength else {
+            throw PlaybackPreparationError.invalidStream
+        }
+        // Retain both the mapped bytes (for resource-loader fallback) and the
+        // file lease used by the direct local AVURLAsset fast path.
+        return storedMedia
+    }
+
     private static func prefixByteCount(for source: PlaybackSource) -> Int {
         guard source.contentLength > 0 else { return 0 }
-        let seconds = 10.0
         let averageBytesPerSecond = source.duration > 0
             ? Double(source.contentLength) / source.duration
             : Double(max(source.bitrate, 0)) / 8
-        let estimatedBytes = averageBytesPerSecond * seconds + 64 * 1_024
+        let estimatedBytes = averageBytesPerSecond * queuePreloadDuration + 64 * 1_024
         let boundedBytes = min(
             Double(source.contentLength),
             max(estimatedBytes, 64 * 1_024)
@@ -1989,6 +4867,15 @@ final class PlayerStore: ObservableObject {
     }
 
     private func isUsable(_ cached: CachedPlaybackSource) -> Bool {
+        if cached.source.delivery == .progressive,
+           Self.hasCompleteCachedMedia(
+               cachedByteCount: cached.cachedPrefix?.count ?? 0,
+               contentLength: cached.source.contentLength
+           ) {
+            // A complete local resource no longer depends on the signed remote
+            // URL, so it remains playable after that URL expires.
+            return true
+        }
         let minimumExpiration = Date().addingTimeInterval(60)
         if let value = URLComponents(
             url: cached.source.url,
@@ -2002,15 +4889,65 @@ final class PlayerStore: ObservableObject {
 
     private func playableSource(
         from streams: [AudioStream],
+        diagnostics: StreamDiagnostics? = nil,
+        resolutionContext: String,
+        traceID: UUID? = nil,
         preferredDelivery: AudioStream.Delivery? = nil
     ) async throws -> PlaybackSource {
         let candidates = preferredDelivery.map { delivery in
             streams.filter { $0.delivery == delivery }
         } ?? streams
+        let playerFetches = (diagnostics?.players ?? []).map { player in
+            PlaybackPlayerFetch(
+                requestIndex: player.requestIndex,
+                client: player.client,
+                status: player.status,
+                startOffsetMilliseconds: player.startOffsetMilliseconds,
+                poTokenMilliseconds: player.poTokenMilliseconds,
+                infoStartOffsetMilliseconds: player.infoStartOffsetMilliseconds,
+                infoDurationMilliseconds: player.infoDurationMilliseconds,
+                completionOffsetMilliseconds: player.completionOffsetMilliseconds,
+                durationMilliseconds: player.durationMilliseconds,
+                error: player.error
+            )
+        }
+        let streamCandidates = diagnostics?.attempts.map { attempt in
+            PlaybackStreamCandidate(
+                client: attempt.client,
+                delivery: attempt.delivery,
+                status: attempt.status,
+                candidateIndex: attempt.candidateIndex,
+                tokenBinding: attempt.tokenBinding,
+                detail: attempt.error ?? attempt.reason,
+                readyOffsetMilliseconds: attempt.readyOffsetMilliseconds
+            )
+        } ?? []
+        let poEvents = diagnostics?.po.map { event in
+            PlaybackPOEvent(
+                stage: event.stage,
+                status: event.status,
+                binding: event.binding,
+                client: event.client,
+                detail: event.error ?? event.reason,
+                startOffsetMilliseconds: event.startOffsetMilliseconds,
+                durationMilliseconds: event.durationMilliseconds
+            )
+        } ?? []
         var recoverableNetworkError: Error?
-        for stream in settings.audioQuality.ordered(candidates) {
+        var rejectedCandidates: [String] = []
+        let orderedCandidates = Self.equalizerOrderedStreams(
+            candidates,
+            quality: settings.audioQuality,
+            equalizerEnabled: equalizer.effectiveProfile?.isEnabled == true
+        )
+        for stream in orderedCandidates {
             try Task.checkCancellation()
             guard let url = URL(string: stream.url),
+                  let candidateIndex = streams.firstIndex(where: {
+                      $0.url == stream.url &&
+                          $0.client == stream.client &&
+                          $0.delivery == stream.delivery
+                  }),
                   stream.delivery == .hls || stream.mimeType.lowercased().hasPrefix("audio/mp4") else {
                 continue
             }
@@ -2021,7 +4958,13 @@ final class PlayerStore: ObservableObject {
                 "Accept-Encoding": "identity"
             ]
             do {
-                let contentLength = try await probe(url: url, stream: stream, headers: headers)
+                let contentLength = try await probe(
+                    url: url,
+                    stream: stream,
+                    headers: headers,
+                    candidateIndex: candidateIndex,
+                    traceID: traceID
+                )
                 let isTokenized = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                     .queryItems?
                     .contains(where: { $0.name == "pot" }) == true
@@ -2037,7 +4980,26 @@ final class PlayerStore: ObservableObject {
                     url: url,
                     mimeType: mimeType,
                     audioQualityLabel: stream.audioQualityLabel,
+                    loudnessDb: stream.loudnessDb,
                     bitrate: stream.bitrate,
+                    client: stream.client,
+                    candidateIndex: candidateIndex,
+                    streamGeneration: diagnostics?.generation,
+                    playerFetches: playerFetches,
+                    poEvents: poEvents,
+                    streamCandidates: streamCandidates,
+                    resolutionContext: resolutionContext,
+                    diagnosticsCapturedUptime: ProcessInfo.processInfo.systemUptime,
+                    clientPreparationMilliseconds: diagnostics?.clientPreparationMilliseconds,
+                    firstCandidateReadyMilliseconds: diagnostics?.firstCandidateReadyMilliseconds,
+                    allPlayerRequestsSettledMilliseconds: diagnostics?.allPlayerRequestsSettledMilliseconds,
+                    bridgeCompletedMilliseconds: diagnostics?.completedMilliseconds,
+                    selectedPlayerCompletedMilliseconds: diagnostics?.players?.first(where: {
+                        stream.client == $0.client || stream.client.hasPrefix("\($0.client)-")
+                    })?.completionOffsetMilliseconds,
+                    selectedCandidateReadyMilliseconds: diagnostics?.attempts.first(where: {
+                        $0.candidateIndex == candidateIndex
+                    })?.readyOffsetMilliseconds,
                     headers: headers,
                     delivery: stream.delivery,
                     contentLength: contentLength,
@@ -2050,13 +5012,18 @@ final class PlayerStore: ObservableObject {
                     recoverableNetworkError = error
                 }
                 Self.logger.error("YouTube \(stream.client, privacy: .public) media probe failed: \(error.localizedDescription, privacy: .public)")
-                AppErrorReporter.record(
-                    error,
-                    source: "Media Probe",
-                    message: "A \(stream.client) \(stream.delivery.rawValue) stream was rejected.",
-                    details: "Bitrate: \(stream.bitrate)"
+                rejectedCandidates.append(
+                    "\(stream.client) \(stream.delivery.rawValue) " +
+                        "(\(stream.bitrate) bps): \(error.localizedDescription)"
                 )
             }
+        }
+        if preferredDelivery == nil, !rejectedCandidates.isEmpty {
+            AppErrorReporter.record(
+                message: "Every compatible media candidate was rejected.",
+                source: "Media Probe",
+                details: rejectedCandidates.prefix(8).joined(separator: "\n")
+            )
         }
         if let recoverableNetworkError {
             throw recoverableNetworkError
@@ -2066,13 +5033,49 @@ final class PlayerStore: ObservableObject {
             PlaybackPreparationError.candidatesRejected
     }
 
-    private func probe(url: URL, stream: AudioStream, headers: [String: String]) async throws -> Int64 {
+    private func probe(
+        url: URL,
+        stream: AudioStream,
+        headers: [String: String],
+        candidateIndex: Int,
+        traceID: UUID?
+    ) async throws -> Int64 {
         if stream.delivery == .hls {
-            try await probeHLS(url: url, stream: stream, headers: headers)
-            return 0
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            do {
+                try await probeHLS(url: url, stream: stream, headers: headers)
+                if let traceID {
+                    recordPlaybackLoadStage(
+                        "Candidate HLS validation",
+                        durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                        details: "Candidate #\(candidateIndex); \(stream.client); succeeded",
+                        traceID: traceID
+                    )
+                }
+                return 0
+            } catch {
+                if let traceID {
+                    recordPlaybackLoadStage(
+                        "Candidate HLS validation",
+                        durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                        details: "Candidate #\(candidateIndex); \(stream.client); failed; \(Self.safeDiagnosticError(error))",
+                        traceID: traceID
+                    )
+                }
+                throw error
+            }
         }
 
-        let (data, http) = try await probeRange(url: url, headers: headers, start: 0, end: 1_023)
+        let (data, http, _) = try await diagnosticProbeRange(
+            url: url,
+            headers: headers,
+            start: 0,
+            end: 1_023,
+            label: "Candidate head probe",
+            client: stream.client,
+            candidateIndex: candidateIndex,
+            traceID: traceID
+        )
         Self.logger.info("YouTube \(stream.client, privacy: .public) \(stream.delivery.rawValue, privacy: .public) probe returned HTTP \(http.statusCode, privacy: .public)")
         guard (200...299).contains(http.statusCode) else {
             throw PlaybackPreparationError.httpStatus(client: stream.client, status: http.statusCode)
@@ -2088,11 +5091,15 @@ final class PlayerStore: ObservableObject {
         if contentLength > 1_048_576 {
             let end = contentLength - 1
             let start = max(1_048_576, end - 1_023)
-            let (coverageData, coverageHTTP) = try await probeRange(
+            let (coverageData, coverageHTTP, _) = try await diagnosticProbeRange(
                 url: url,
                 headers: headers,
                 start: start,
-                end: end
+                end: end,
+                label: "Candidate tail probe",
+                client: stream.client,
+                candidateIndex: candidateIndex,
+                traceID: traceID
             )
             Self.logger.info("YouTube \(stream.client, privacy: .public) progressive coverage probe returned HTTP \(coverageHTTP.statusCode, privacy: .public)")
             guard coverageHTTP.statusCode == 206 else {
@@ -2114,6 +5121,58 @@ final class PlayerStore: ObservableObject {
         return contentLength
     }
 
+    private func diagnosticProbeRange(
+        url: URL,
+        headers: [String: String],
+        start: Int64,
+        end: Int64,
+        label: String,
+        client: String,
+        candidateIndex: Int,
+        traceID: UUID?
+    ) async throws -> (Data, HTTPURLResponse, String?) {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        do {
+            let result = try await probeRange(
+                url: url,
+                headers: headers,
+                start: start,
+                end: end
+            )
+            if let traceID {
+                recordPlaybackLoadStage(
+                    label,
+                    durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                    details: ([
+                        "Candidate #\(candidateIndex)",
+                        client,
+                        "range \(start)-\(end)",
+                        "HTTP \(result.1.statusCode)",
+                        "\(result.0.count) bytes"
+                    ] + [result.2].compactMap { $0 }).joined(separator: "; "),
+                    traceID: traceID
+                )
+            }
+            return result
+        } catch {
+            if let traceID {
+                recordPlaybackLoadStage(
+                    label,
+                    durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                    details: [
+                        "Candidate #\(candidateIndex)",
+                        client,
+                        "range \(start)-\(end)",
+                        "failed",
+                        Self.safeDiagnosticError(error)
+                    ].joined(separator: "; "),
+                    traceID: traceID
+                )
+            }
+            throw error
+        }
+    }
+
     private func probeHLS(
         url: URL,
         stream: AudioStream,
@@ -2130,7 +5189,7 @@ final class PlayerStore: ObservableObject {
                 throw PlaybackPreparationError.invalidStream
             }
 
-            let (playlistData, playlistHTTP) = try await probeRequest(
+            let (playlistData, playlistHTTP, _) = try await probeRequest(
                 url: playlistURL,
                 headers: headers,
                 range: nil
@@ -2171,7 +5230,7 @@ final class PlayerStore: ObservableObject {
             } else {
                 requestedRange = 0...1_023
             }
-            let (mediaByteCount, mediaHTTP) = try await probePrefix(
+            let (mediaByteCount, mediaHTTP, _) = try await probePrefix(
                 url: reference.url,
                 headers: headers,
                 range: requestedRange,
@@ -2202,6 +5261,16 @@ final class PlayerStore: ObservableObject {
         }
 
         throw PlaybackPreparationError.invalidStream
+    }
+
+    private static func safeDiagnosticError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            return "URL error \(urlError.code.rawValue) (\(urlError.code))"
+        }
+        if let playbackError = error as? PlaybackPreparationError {
+            return playbackError.localizedDescription
+        }
+        return String(describing: type(of: error))
     }
 
     private static func selectedHLSReference(
@@ -2395,7 +5464,7 @@ final class PlayerStore: ObservableObject {
         headers: [String: String],
         start: Int64,
         end: Int64
-    ) async throws -> (Data, HTTPURLResponse) {
+    ) async throws -> (Data, HTTPURLResponse, String?) {
         try await probeRequest(url: url, headers: headers, range: start...end)
     }
 
@@ -2403,7 +5472,7 @@ final class PlayerStore: ObservableObject {
         url: URL,
         headers: [String: String],
         range: ClosedRange<Int64>?
-    ) async throws -> (Data, HTTPURLResponse) {
+    ) async throws -> (Data, HTTPURLResponse, String?) {
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpShouldHandleCookies = false
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
@@ -2414,12 +5483,16 @@ final class PlayerStore: ObservableObject {
             )
         }
 
-        let (data, response) = try await mediaSession.data(for: request)
+        let metricsCollector = PlaybackURLSessionMetricsCollector()
+        let (data, response) = try await mediaSession.data(
+            for: request,
+            delegate: metricsCollector
+        )
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw PlaybackPreparationError.invalidStream
         }
-        return (data, http)
+        return (data, http, metricsCollector.summary())
     }
 
     private func probePrefix(
@@ -2427,7 +5500,7 @@ final class PlayerStore: ObservableObject {
         headers: [String: String],
         range: ClosedRange<Int64>,
         maximumBytes: Int
-    ) async throws -> (Int, HTTPURLResponse) {
+    ) async throws -> (Int, HTTPURLResponse, String?) {
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpShouldHandleCookies = false
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
@@ -2436,12 +5509,18 @@ final class PlayerStore: ObservableObject {
             forHTTPHeaderField: "Range"
         )
 
-        let (bytes, response) = try await mediaSession.bytes(for: request)
+        let metricsCollector = PlaybackURLSessionMetricsCollector()
+        let (bytes, response) = try await mediaSession.bytes(
+            for: request,
+            delegate: metricsCollector
+        )
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw PlaybackPreparationError.invalidStream
         }
-        guard (200...299).contains(http.statusCode) else { return (0, http) }
+        guard (200...299).contains(http.statusCode) else {
+            return (0, http, metricsCollector.summary())
+        }
 
         // URLSession.data(for:) buffers a complete response when a server
         // ignores Range. Streaming and stopping here keeps the validation probe
@@ -2452,7 +5531,7 @@ final class PlayerStore: ObservableObject {
             byteCount += 1
         }
         try Task.checkCancellation()
-        return (byteCount, http)
+        return (byteCount, http, metricsCollector.summary())
     }
 
     private static func contentLength(from response: HTTPURLResponse, url: URL) -> Int64 {
@@ -2496,11 +5575,27 @@ final class PlayerStore: ObservableObject {
             }
             .store(in: &playerObservers)
 
+        player.publisher(for: \.reasonForWaitingToPlay)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] reason in
+                Task { @MainActor in
+                    guard let self, self.activePlaybackLoadTrace != nil else { return }
+                    self.recordPlaybackLoadStage(
+                        "AVPlayer waiting reason changed",
+                        details: reason?.rawValue ?? "none"
+                    )
+                }
+            }
+            .store(in: &playerObservers)
+
         installTimeObserver()
         let endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
-            guard notification.object as? AVPlayerItem === self?.player.currentItem else { return }
+            guard let endedItem = notification.object as? AVPlayerItem else { return }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      self.acceptsLocalPlaybackCommands,
+                      !self.equalizerSwapInProgress,
+                      endedItem === self.player.currentItem else { return }
                 let snapshot = self.playbackSnapshot(at: self.player.currentTime())
                 self.samplePlaybackProgress(
                     at: self.player.currentTime(),
@@ -2531,13 +5626,27 @@ final class PlayerStore: ObservableObject {
             }
         }
         let stalledObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main) { [weak self] notification in
-            guard notification.object as? AVPlayerItem === self?.player.currentItem else { return }
-            Task { @MainActor in self?.isLoading = self?.wantsPlayback == true }
+            guard let stalledItem = notification.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self,
+                      self.acceptsLocalPlaybackCommands,
+                      stalledItem === self.player.currentItem else { return }
+                self.isLoading = self.wantsPlayback
+            }
         }
         let failedObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
-            guard notification.object as? AVPlayerItem === self?.player.currentItem else { return }
+            guard let failedItem = notification.object as? AVPlayerItem else { return }
             let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-            Task { @MainActor in self?.handlePlaybackFailure(error: error) }
+            Task { @MainActor in
+                guard let self,
+                      self.acceptsLocalPlaybackCommands,
+                      failedItem === self.player.currentItem else { return }
+                if self.equalizerSwapInProgress {
+                    self.handleEqualizerReplacementFailure()
+                    return
+                }
+                self.handlePlaybackFailure(error: error)
+            }
         }
         notificationObservers = [endObserver, stalledObserver, failedObserver]
 #if os(iOS)
@@ -2566,6 +5675,16 @@ final class PlayerStore: ObservableObject {
     }
 
     private func observeSettings() {
+        settings.$volumeNormalizationEnabled
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.applyEffectiveVolume()
+                }
+            }
+            .store(in: &playerObservers)
+
         settings.$audioQuality
             .removeDuplicates()
             .dropFirst()
@@ -2588,6 +5707,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func invalidatePrefetchedPlaybackForQualityChange() {
+        discardPreparedSuccessor()
         playbackCacheGeneration += 1
         prefetchNearBoundaryRetryKey = nil
         prefetchTask?.cancel()
@@ -2598,6 +5718,7 @@ final class PlayerStore: ObservableObject {
         inFlightPlaybackSources.removeAll()
         prefetchAttemptedTrackIDs.removeAll()
         cachedPlaybackSources.removeAll()
+        queuePreloadProfiles.removeAll()
         prefixCacheRevision += 1
         let revision = prefixCacheRevision
         Task {
@@ -2607,6 +5728,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func handleAutomixSettingChange(isEnabled: Bool) {
+        guard acceptsLocalPlaybackCommands else { return }
         guard !isEnabled else {
             exhaustedAutomixProfileKey = nil
             ensureAutomixTail()
@@ -2663,6 +5785,8 @@ final class PlayerStore: ObservableObject {
         isPlayingOverride: Bool? = nil,
         allowsContinuityRetry: Bool = false
     ) {
+        refreshEqualizerStatus()
+        guard !equalizerSwapInProgress else { return }
         let snapshot = playbackSnapshot(at: time)
 
         if publishesUI {
@@ -2690,9 +5814,14 @@ final class PlayerStore: ObservableObject {
     }
 
     private func recordQualifiedListen(to track: Track) {
+        let isRotationPlayback = rotationTrackIDs.contains(track.id)
+        let isIntentional = !automixTrackIDs.contains(track.id)
+            && !homeGeneratedTrackIDs.contains(track.id)
         let preferenceWeight: Double
         if automixTrackIDs.contains(track.id) {
             preferenceWeight = 0.1
+        } else if isRotationPlayback && !isIntentional {
+            preferenceWeight = 0
         } else if homeGeneratedTrackIDs.contains(track.id) {
             preferenceWeight = 0.2
         } else {
@@ -2700,7 +5829,9 @@ final class PlayerStore: ObservableObject {
         }
         listeningHistory.recordListen(
             to: track,
-            preferenceWeight: preferenceWeight
+            preferenceWeight: preferenceWeight,
+            isIntentional: isIntentional,
+            isRotationPlayback: isRotationPlayback
         )
         if !resolvedPlaybackHabitIDs.contains(playbackHabitID) {
             recordPlaybackHabit(.qualifiedPlay, for: track)
@@ -2802,11 +5933,15 @@ final class PlayerStore: ObservableObject {
               prefetchAttemptedTrackIDs.contains(nextTrack.id) else { return }
         if let cached = cachedPlaybackSources[nextTrack.id] {
             if isUsable(cached) {
-                // HLS has no byte prefix to warm. A progressive source without
-                // a prefix is only partially warm and should retry the byte
-                // download while reusing its already-validated URL.
+                // HLS delegates warming to AVPlayer. Any progressive source
+                // that is not completely cached should retry its background
+                // download while reusing the already-validated URL and any
+                // prefix bytes from the first attempt.
                 guard cached.source.delivery == .progressive,
-                      cached.cachedPrefix == nil else {
+                      !Self.hasCompleteCachedMedia(
+                          cachedByteCount: cached.cachedPrefix?.count ?? 0,
+                          contentLength: cached.source.contentLength
+                      ) else {
                     return
                 }
             } else {
@@ -2824,6 +5959,9 @@ final class PlayerStore: ObservableObject {
     }
 
     private func playbackSnapshot(at time: CMTime? = nil) -> (elapsed: Double, duration: Double) {
+        if let position = equalizerReplacement?.position ?? equalizerRollbackPosition {
+            return (position, progress.duration)
+        }
         let rawElapsed = (time ?? player.currentTime()).seconds
         let safeElapsed = rawElapsed.isFinite ? max(rawElapsed, 0) : 0
         let itemDuration = player.currentItem?.duration.seconds ?? 0
@@ -2860,26 +5998,353 @@ final class PlayerStore: ObservableObject {
             .sink { [weak self, weak item] status in
                 Task { @MainActor in
                     guard let self, item === self.player.currentItem else { return }
+                    if self.equalizerSwapInProgress {
+                        if status == .failed { self.handleEqualizerReplacementFailure() }
+                        return
+                    }
+                    if let item {
+                        self.recordPlayerItemDiagnosticState("Player item status changed", item: item)
+                    }
                     switch status {
                     case .unknown:
-                        self.isLoading = self.wantsPlayback
+                        self.isLoading = self.wantsPlayback || self.incomingRestoreTransferID != nil
                     case .readyToPlay:
                         Self.logger.info(
                             "AVPlayer item ready for \(self.currentTrack?.id ?? "<none>", privacy: .public)"
                         )
+                        self.recordPlaybackLoadStage("Player item ready")
                         self.emitPlaybackReadyHaptic()
                         self.requestPlayerPlayback()
+                        // Playback and item readiness can arrive in either
+                        // order. The matching time-control callback handles
+                        // ready-first; this call handles playing-first. The
+                        // existing prefetch guards make both edges idempotent.
+                        self.startSpeculativePrefetchIfNeeded()
                     case .failed:
-                        self.handlePlaybackFailure(error: item?.error)
+                        if self.acceptsLocalPlaybackCommands {
+                            self.handlePlaybackFailure(error: item?.error)
+                        } else {
+                            self.isLoading = false
+                        }
                     @unknown default:
                         self.handlePlaybackFailure(fallback: "The audio player entered an unknown state.")
                     }
                 }
             }
             .store(in: &itemObservers)
+
+        item.publisher(for: \.isPlaybackBufferEmpty)
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item, item === self.player.currentItem else { return }
+                    self.recordPlayerItemDiagnosticState("Player buffer-empty changed", item: item)
+                }
+            }
+            .store(in: &itemObservers)
+
+        item.publisher(for: \.isPlaybackLikelyToKeepUp)
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item, item === self.player.currentItem else { return }
+                    self.recordPlayerItemDiagnosticState("Player keep-up changed", item: item)
+                }
+            }
+            .store(in: &itemObservers)
+
+        item.publisher(for: \.isPlaybackBufferFull)
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item, item === self.player.currentItem else { return }
+                    self.recordPlayerItemDiagnosticState("Player buffer-full changed", item: item)
+                }
+            }
+            .store(in: &itemObservers)
+
+        item.publisher(for: \.loadedTimeRanges)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item, item === self.player.currentItem else { return }
+                    self.recordPlayerItemDiagnosticState("Player loaded ranges changed", item: item)
+                }
+            }
+            .store(in: &itemObservers)
+    }
+
+    private func recordPlayerItemDiagnosticState(_ event: String, item: AVPlayerItem) {
+        guard activePlaybackLoadTrace != nil else { return }
+        recordPlaybackLoadStage(
+            event,
+            details: [
+                "status \(Self.playerItemStatusDescription(item.status))",
+                "bufferEmpty \(item.isPlaybackBufferEmpty)",
+                "bufferFull \(item.isPlaybackBufferFull)",
+                "likelyToKeepUp \(item.isPlaybackLikelyToKeepUp)",
+                "loadedRanges \(Self.timeRangesDescription(item.loadedTimeRanges))",
+                "waiting \(player.reasonForWaitingToPlay?.rawValue ?? "none")"
+            ].joined(separator: "; ")
+        )
+    }
+
+    private func removeStartupTimeObserver() {
+        startupTimeObserverID = UUID()
+        if let startupTimeObserver {
+            player.removeTimeObserver(startupTimeObserver)
+            self.startupTimeObserver = nil
+        }
+    }
+
+    private func observeFirstMediaAdvance(
+        traceID: UUID,
+        item: AVPlayerItem,
+        baseline: Double
+    ) {
+        removeStartupTimeObserver()
+        let observerID = UUID()
+        startupTimeObserverID = observerID
+        startupTimeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.02, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self, weak item] time in
+            Task { @MainActor in
+                guard let self,
+                      let item,
+                      self.startupTimeObserverID == observerID,
+                      self.player.currentItem === item,
+                      self.activePlaybackLoadTrace?.id == traceID else { return }
+                let seconds = time.seconds
+                guard seconds.isFinite, seconds > baseline + 0.001 else { return }
+                self.recordFirstMediaAdvance(traceID: traceID)
+            }
+        }
+    }
+
+    private func recordFirstMediaAdvance(traceID: UUID) {
+        guard var trace = activePlaybackLoadTrace,
+              trace.id == traceID,
+              trace.firstMediaAdvanceMilliseconds == nil else { return }
+        let elapsed = Self.elapsedMilliseconds(since: trace.startedUptime)
+        trace.firstMediaAdvanceMilliseconds = elapsed
+        activePlaybackLoadTrace = trace
+        removeStartupTimeObserver()
+        recordPlaybackLoadStage(
+            "Media timeline first advanced",
+            details: "Observed by a 20 ms periodic probe; this precedes physical output",
+            traceID: traceID,
+            elapsedMilliseconds: elapsed
+        )
+        updateEstimatedAudibleOutput(
+            baseElapsedMilliseconds: elapsed,
+            traceID: traceID,
+            basis: "first media-timeline advance"
+        )
+    }
+
+    private func updateEstimatedAudibleOutput(
+        baseElapsedMilliseconds: Double,
+        traceID: UUID,
+        basis: String,
+        isVerifiedRouteTransition: Bool = false
+    ) {
+        guard var trace = activePlaybackLoadTrace, trace.id == traceID else { return }
+#if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let routeLatency = max(session.outputLatency * 1_000, 0)
+        let ioBuffer = max(session.ioBufferDuration * 1_000, 0)
+        let estimate = Self.estimatedAudibleOutputMilliseconds(
+            firstMediaAdvanceMilliseconds: baseElapsedMilliseconds,
+            routeOutputLatencySeconds: session.outputLatency
+        )
+        let routeDescription = Self.audioOutputsDescription(session.currentRoute.outputs)
+        if trace.initialEstimatedAudibleMilliseconds == nil {
+            trace.initialEstimatedAudibleMilliseconds = estimate
+            trace.initialOutputRoute = routeDescription
+        }
+        trace.audibleEstimateBaseMilliseconds = baseElapsedMilliseconds
+        trace.routeOutputLatencyMilliseconds = routeLatency
+        trace.routeIOBufferMilliseconds = ioBuffer
+        trace.estimatedAudibleMilliseconds = estimate
+        trace.outputRoute = routeDescription
+        trace.outputRouteSignature = Self.audioOutputSignature(
+            session.currentRoute.outputs
+        )
+#else
+        let estimate = baseElapsedMilliseconds
+        if trace.initialEstimatedAudibleMilliseconds == nil {
+            trace.initialEstimatedAudibleMilliseconds = estimate
+        }
+        trace.audibleEstimateBaseMilliseconds = baseElapsedMilliseconds
+        trace.estimatedAudibleMilliseconds = estimate
+#endif
+        activePlaybackLoadTrace = trace
+        var estimateDetails = [
+            "estimate based on \(basis)",
+            isVerifiedRouteTransition
+                ? "verified output-route transition"
+                : "initial output route"
+        ]
+#if os(iOS)
+        estimateDetails.append(
+            "route-reported output latency \(Self.formatted(trace.routeOutputLatencyMilliseconds ?? 0)) ms"
+        )
+        estimateDetails.append(
+            "I/O buffer \(Self.formatted(trace.routeIOBufferMilliseconds ?? 0)) ms logged separately"
+        )
+        estimateDetails.append("route \(trace.outputRoute ?? "none")")
+#endif
+        estimateDetails.append("not a physical-speaker callback")
+        recordPlaybackLoadStage(
+            "Estimated audible output",
+            details: estimateDetails.joined(separator: "; "),
+            traceID: traceID,
+            elapsedMilliseconds: trace.estimatedAudibleMilliseconds
+        )
+        schedulePlaybackTraceFinalization(traceID: traceID)
+    }
+
+    private func schedulePlaybackTraceFinalization(traceID: UUID) {
+        guard let trace = activePlaybackLoadTrace,
+              trace.id == traceID,
+              trace.firstMediaAdvanceMilliseconds != nil,
+              trace.estimatedAudibleMilliseconds != nil else { return }
+        playbackTraceFinalizationTask?.cancel()
+        let observedStart = trace.observedPlayerStartMilliseconds ?? 0
+        // Keep the trace correlated briefly so a post-start CarPlay/AirPlay
+        // route change can replace an unrealistically small initial estimate.
+        let settlementDeadline = observedStart + 4_000
+        let audibleDeadline = (trace.estimatedAudibleMilliseconds ?? observedStart)
+            + (trace.routeIOBufferMilliseconds ?? 0)
+        let routeStabilityDeadline = (trace.audibleEstimateBaseMilliseconds ?? observedStart)
+            + 1_000
+        let targetElapsed = max(
+            settlementDeadline,
+            audibleDeadline,
+            routeStabilityDeadline
+        )
+        let remainingMilliseconds = max(
+            targetElapsed - Self.elapsedMilliseconds(since: trace.startedUptime),
+            0
+        )
+        playbackTraceFinalizationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(remainingMilliseconds * 1_000_000)
+                )
+            } catch {
+                return
+            }
+            guard let self,
+                  let currentTrace = activePlaybackLoadTrace,
+                  currentTrace.id == traceID,
+                  currentTrace.observedPlayerStartMilliseconds != nil else {
+                return
+            }
+#if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            let currentSignature = Self.audioOutputSignature(
+                session.currentRoute.outputs
+            )
+            if let recordedSignature = currentTrace.outputRouteSignature,
+               recordedSignature != currentSignature {
+                let elapsed = Self.elapsedMilliseconds(
+                    since: currentTrace.startedUptime
+                )
+                recordPlaybackLoadStage(
+                    "Output route changed before timing settlement",
+                    details: "Route identity changed without a correlated notification; estimate resampled",
+                    traceID: traceID,
+                    elapsedMilliseconds: elapsed
+                )
+                updateEstimatedAudibleOutput(
+                    baseElapsedMilliseconds: elapsed,
+                    traceID: traceID,
+                    basis: "verified output-route identity change",
+                    isVerifiedRouteTransition: true
+                )
+                return
+            }
+#endif
+            let elapsed = Self.elapsedMilliseconds(since: currentTrace.startedUptime)
+            if playbackTraceReachedOutputDeadline(
+                currentTrace,
+                elapsedMilliseconds: elapsed,
+                requiresActiveTransport: true
+            ) {
+                finishPlaybackLoadTrace(outcome: .playing)
+            } else {
+                finishPlaybackLoadTrace(
+                    outcome: .unconfirmed,
+                    failure: "Playback did not remain active through the estimated output deadline."
+                )
+            }
+        }
+    }
+
+    private func schedulePlaybackTraceConfirmationWatchdog(traceID: UUID) {
+        guard let trace = activePlaybackLoadTrace, trace.id == traceID else { return }
+        playbackTraceFinalizationTask?.cancel()
+        let targetElapsed = (trace.observedPlayerStartMilliseconds ?? 0) + 15_000
+        let remainingMilliseconds = max(
+            targetElapsed - Self.elapsedMilliseconds(since: trace.startedUptime),
+            0
+        )
+        playbackTraceFinalizationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(remainingMilliseconds * 1_000_000)
+                )
+            } catch {
+                return
+            }
+            guard let self,
+                  let currentTrace = activePlaybackLoadTrace,
+                  currentTrace.id == traceID,
+                  currentTrace.firstMediaAdvanceMilliseconds == nil ||
+                    currentTrace.estimatedAudibleMilliseconds == nil else {
+                return
+            }
+            recordPlaybackLoadStage(
+                "Audible timing unconfirmed",
+                details: "AVPlayer reported playing, but the media timeline did not advance within the 15 second observation window",
+                traceID: traceID
+            )
+            finishPlaybackLoadTrace(
+                outcome: .unconfirmed,
+                failure: "Transport started, but media/output timing could not be confirmed."
+            )
+        }
     }
 
     private func handleTimeControlStatus(_ status: AVPlayer.TimeControlStatus) {
+        if equalizerSwapInProgress {
+            isPlaying = false
+            isLoading = wantsPlayback
+            return
+        }
+        if status == .playing, !acceptsLocalPlaybackCommands {
+            wantsPlayback = false
+            player.pause()
+            isPlaying = false
+            isLoading = false
+            updateNowPlaying()
+            return
+        }
+        if activePlaybackLoadTrace != nil {
+            recordPlaybackLoadStage(
+                "AVPlayer time-control changed",
+                details: [
+                    "status \(Self.timeControlStatusDescription(status))",
+                    "reason \(player.reasonForWaitingToPlay?.rawValue ?? "none")",
+                    "rate \(Self.formatted(player.rate))"
+                ].joined(separator: "; ")
+            )
+        }
         let wasPlaying = isPlaying
         if wasPlaying, status != .playing {
             // Credit the final interval before a pause or stall. Background
@@ -2890,6 +6355,24 @@ final class PlayerStore: ObservableObject {
                 publishesUI: shouldPublishPlaybackProgress,
                 isPlayingOverride: true
             )
+            if let trace = activePlaybackLoadTrace,
+               trace.observedPlayerStartMilliseconds != nil {
+                let elapsed = Self.elapsedMilliseconds(since: trace.startedUptime)
+                if playbackTraceReachedOutputDeadline(
+                    trace,
+                    elapsedMilliseconds: elapsed,
+                    requiresActiveTransport: false
+                ) {
+                    finishPlaybackLoadTrace(outcome: .playing)
+                } else if trace.firstMediaAdvanceMilliseconds != nil || !wantsPlayback {
+                    finishPlaybackLoadTrace(
+                        outcome: wantsPlayback ? .unconfirmed : .cancelled,
+                        failure: wantsPlayback
+                            ? "Playback transport was interrupted before the estimated output deadline."
+                            : "Playback was paused before the estimated output deadline."
+                    )
+                }
+            }
         }
 
         switch status {
@@ -2900,6 +6383,27 @@ final class PlayerStore: ObservableObject {
             consecutiveAutomixPlaybackFailureCount = 0
             isPlaying = true
             isLoading = false
+            if var trace = activePlaybackLoadTrace,
+               trace.observedPlayerStartMilliseconds == nil,
+               let item = player.currentItem {
+                let elapsed = Self.elapsedMilliseconds(since: trace.startedUptime)
+                trace.playerItemIdentity = ObjectIdentifier(item)
+                trace.observedPlayerStartMilliseconds = elapsed
+                activePlaybackLoadTrace = trace
+                recordPlaybackLoadStage(
+                    "AVPlayer entered playing",
+                    details: "Transport state only; audio may not have reached the output route",
+                    traceID: trace.id,
+                    elapsedMilliseconds: elapsed
+                )
+                let baseline = player.currentTime().seconds
+                observeFirstMediaAdvance(
+                    traceID: trace.id,
+                    item: item,
+                    baseline: baseline.isFinite ? baseline : 0
+                )
+                schedulePlaybackTraceConfirmationWatchdog(traceID: trace.id)
+            }
             if let transitionStartedAt = queueTransitionStartedAt {
                 let milliseconds = max(
                     (ProcessInfo.processInfo.systemUptime - transitionStartedAt) * 1_000,
@@ -2933,6 +6437,17 @@ final class PlayerStore: ObservableObject {
     private func handlePlaybackFailure(error: Error? = nil, fallback: String = "Unable to play this audio stream.") {
         creditPlaybackThroughCurrentTimeIfNeeded()
         let event = player.currentItem?.errorLog()?.events.last
+        let loadFailure = error?.localizedDescription
+            ?? event?.errorComment
+            ?? fallback
+        recordPlaybackLoadStage(
+            "Player failed",
+            details: loadFailure
+        )
+        finishPlaybackLoadTrace(
+            outcome: .failed,
+            failure: loadFailure
+        )
         let diagnosticDetails = playbackFailureDiagnosticDetails(
             error: error,
             fallback: fallback
@@ -3004,6 +6519,7 @@ final class PlayerStore: ObservableObject {
         emitPlaybackFailureHaptic()
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
+        activeCachedMediaFile = nil
         updateNowPlaying()
     }
 
@@ -3067,10 +6583,21 @@ final class PlayerStore: ObservableObject {
 
         switch type {
         case .began:
+            creditPlaybackThroughCurrentTimeIfNeeded()
+            audioSessionInterruptionReasonRawValue = (
+                notification.userInfo?[AVAudioSessionInterruptionReasonKey] as? NSNumber
+            )?.uintValue
             isAudioSessionInterrupted = true
             playbackRequestedDuringAudioInterruption = false
             audioSessionActivationRetryTask?.cancel()
             audioSessionActivationRetryTask = nil
+            // Do not rely on AVAudioSession to pause AVPlayer implicitly. In
+            // particular, an already-buffered item can otherwise keep playing
+            // over an incoming or active phone call.
+            player.pause()
+            isPlaying = false
+            isLoading = false
+            updateNowPlaying()
         case .ended:
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
@@ -3079,8 +6606,15 @@ final class PlayerStore: ObservableObject {
                 || needsAudioSessionActivationRetry
 
             isAudioSessionInterrupted = false
+            audioSessionInterruptionReasonRawValue = nil
             playbackRequestedDuringAudioInterruption = false
-            guard wantsPlayback, shouldResume else { return }
+            guard wantsPlayback else { return }
+            guard shouldResume else {
+                wantsPlayback = false
+                isLoading = false
+                updateNowPlaying()
+                return
+            }
             requestPlayerPlayback()
         @unknown default:
             break
@@ -3105,11 +6639,37 @@ final class PlayerStore: ObservableObject {
         Self.logger.info(
             "Audio route changed: reason=\(Self.routeChangeReasonDescription(reason), privacy: .public); outputs=\(Self.audioOutputsDescription(session.currentRoute.outputs), privacy: .public)"
         )
-        AppErrorReporter.record(
-            message: "The audio output route changed.",
-            source: "Audio Route",
-            details: details
-        )
+        if let trace = activePlaybackLoadTrace {
+            let elapsed = Self.elapsedMilliseconds(since: trace.startedUptime)
+            let currentSignature = Self.audioOutputSignature(
+                session.currentRoute.outputs
+            )
+            let previousSignature = previousRoute.map {
+                Self.audioOutputSignature($0.outputs)
+            } ?? trace.outputRouteSignature
+            let outputIdentityChanged = previousSignature.map {
+                $0 != currentSignature
+            } ?? false
+            recordPlaybackLoadStage(
+                "Audio output route changed",
+                details: "\(Self.routeChangeReasonDescription(reason)); \(Self.audioOutputsDescription(session.currentRoute.outputs)); output latency \(Self.formatted(max(session.outputLatency * 1_000, 0))) ms; output identity \(outputIdentityChanged ? "changed" : "unchanged")",
+                traceID: trace.id,
+                elapsedMilliseconds: elapsed
+            )
+            if trace.observedPlayerStartMilliseconds != nil,
+               trace.firstMediaAdvanceMilliseconds != nil,
+               outputIdentityChanged,
+               trace.outputRouteSignature != currentSignature {
+                updateEstimatedAudibleOutput(
+                    baseElapsedMilliseconds: elapsed,
+                    traceID: trace.id,
+                    basis: "output-route transition after transport start",
+                    isVerifiedRouteTransition: true
+                )
+            }
+        } else {
+            Self.logger.debug("Audio route details: \(details, privacy: .public)")
+        }
         if wantsPlayback, needsAudioSessionActivationRetry {
             requestPlayerPlayback()
         }
@@ -3126,6 +6686,16 @@ final class PlayerStore: ObservableObject {
         return outputs.map { output in
             let channelCount = output.channels?.count ?? 0
             return "\(output.portType.rawValue)(channels=\(channelCount))"
+        }.joined(separator: ",")
+    }
+
+    private static func audioOutputSignature(
+        _ outputs: [AVAudioSessionPortDescription]
+    ) -> String {
+        guard !outputs.isEmpty else { return "none" }
+        return outputs.map { output in
+            let channelCount = output.channels?.count ?? 0
+            return "\(output.uid)|\(output.portType.rawValue)|\(channelCount)"
         }.joined(separator: ",")
     }
 
@@ -3236,7 +6806,8 @@ final class PlayerStore: ObservableObject {
         after error: Error,
         for track: Track
     ) -> Bool {
-        guard wantsPlayback,
+        guard acceptsLocalPlaybackCommands,
+              wantsPlayback,
               currentTrack?.id == track.id,
               Self.isRecoverablePlaybackNetworkError(error) else { return false }
         if playbackRetryTask != nil { return true }
@@ -3256,9 +6827,10 @@ final class PlayerStore: ObservableObject {
         playbackRequestID = UUID()
         player.pause()
         itemObservers.removeAll()
-        player.replaceCurrentItem(with: nil)
+        removeAllPlayerItems()
         activeResourceLoader?.invalidate()
         activeResourceLoader = nil
+        activeCachedMediaFile = nil
         isPlaying = false
         isLoading = true
         errorMessage = "Network interrupted. Retrying playback…"
@@ -3277,6 +6849,7 @@ final class PlayerStore: ObservableObject {
                 return
             }
             guard let self,
+                  self.acceptsLocalPlaybackCommands,
                   self.wantsPlayback,
                   self.currentTrack?.id == track.id else { return }
             self.playbackRetryTask = nil
@@ -3309,6 +6882,21 @@ final class PlayerStore: ObservableObject {
             return nil
         }
         return audioSessionActivationRetryDelays[attempt - 1]
+    }
+
+    static func shouldRecoverAudioSessionForExplicitPlayback(
+        isInterrupted: Bool,
+        isExplicitPlaybackRequest: Bool
+    ) -> Bool {
+        isInterrupted && isExplicitPlaybackRequest
+    }
+
+    static func isTerminalPlaybackResolutionError(_ error: Error) -> Bool {
+        guard let serviceError = error as? YouTubeServiceError else { return false }
+        if case .videoUnavailable = serviceError {
+            return true
+        }
+        return false
     }
 
     static func isRecoverablePlaybackNetworkError(_ error: Error) -> Bool {
@@ -3363,52 +6951,103 @@ final class PlayerStore: ObservableObject {
     private func configureRemoteCommands() {
         let commands = MPRemoteCommandCenter.shared()
         commands.playCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            if (self.player.currentItem == nil || self.player.currentItem?.status == .failed),
-               let currentTrack = self.currentTrack {
-                self.retryPlaybackIntentionally(currentTrack)
-            } else if self.duration > 0,
-                      self.currentPlaybackElapsed() >= max(self.duration - 0.25, 0) {
-                self.wantsPlayback = true
-                self.advanceQueue()
-            } else {
-                self.wantsPlayback = true
-                self.requestPlayerPlayback()
+            guard let self, self.acceptsLocalPlaybackCommands else {
+                return .commandFailed
             }
+            self.reservePlaybackIntent()
+            guard let currentTrack = self.currentTrack else {
+                return .commandFailed
+            }
+            self.resumeCurrentPlaybackIntentionally(currentTrack)
             return .success
         }
         commands.pauseCommand.addTarget { [weak self] _ in
-            self?.creditPlaybackThroughCurrentTimeIfNeeded()
-            self?.cancelAutomaticPlaybackRetry(resetAttemptCount: false)
-            self?.queueTransitionStartedAt = nil
-            self?.wantsPlayback = false
-            self?.boundaryWaitingTrackID = nil
-            self?.player.pause()
-            self?.isLoading = false
-            self?.updateNowPlaying()
+            guard let self, self.acceptsLocalPlaybackCommands else {
+                return .commandFailed
+            }
+            self.reservePlaybackIntent()
+            self.creditPlaybackThroughCurrentTimeIfNeeded()
+            self.cancelAutomaticPlaybackRetry(resetAttemptCount: false)
+            self.queueTransitionStartedAt = nil
+            self.wantsPlayback = false
+            self.boundaryWaitingTrackID = nil
+            self.player.pause()
+            self.isLoading = false
+            self.updateNowPlaying()
             return .success
         }
-        commands.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
-        commands.previousTrackCommand.addTarget { [weak self] _ in self?.previous(); return .success }
+        commands.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let self,
+                  self.acceptsLocalPlaybackCommands,
+                  self.currentTrack != nil else {
+                return .commandFailed
+            }
+            self.togglePlayback()
+            return .success
+        }
+        commands.nextTrackCommand.addTarget { [weak self] _ in
+            guard let self, self.acceptsLocalPlaybackCommands else {
+                return .commandFailed
+            }
+            self.next()
+            return .success
+        }
+        commands.previousTrackCommand.addTarget { [weak self] _ in
+            guard let self, self.acceptsLocalPlaybackCommands else {
+                return .commandFailed
+            }
+            self.previous()
+            return .success
+        }
         commands.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            self?.seek(to: event.positionTime)
+            guard let self,
+                  self.acceptsLocalPlaybackCommands,
+                  let event = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            self.seek(to: event.positionTime)
             return .success
         }
+        updateRemoteCommandAvailability()
+    }
+
+    private func updateRemoteCommandAvailability() {
+        let commands = MPRemoteCommandCenter.shared()
+        let isControllable = acceptsLocalPlaybackCommands && currentTrack != nil
+        commands.playCommand.isEnabled = isControllable
+        commands.pauseCommand.isEnabled = isControllable
+        commands.togglePlayPauseCommand.isEnabled = isControllable
+        commands.nextTrackCommand.isEnabled = isControllable
+        commands.previousTrackCommand.isEnabled = isControllable
+        commands.changePlaybackPositionCommand.isEnabled = isControllable
     }
 
     private func updateNowPlaying() {
+        updateRemoteCommandAvailability()
         guard let track = currentTrack else { return }
         let snapshot = playbackSnapshot()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyPersistentID: NSNumber(
+                value: Self.nowPlayingPersistentID(for: track.id)
+            ),
+            MPMediaItemPropertyMediaType: NSNumber(value: MPMediaType.music.rawValue),
             MPMediaItemPropertyPlaybackDuration: snapshot.duration,
+            MPNowPlayingInfoPropertyExternalContentIdentifier: track.id,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.elapsed,
             MPNowPlayingInfoPropertyPlaybackRate:
                 player.timeControlStatus == .playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
         ]
+        if let albumName = track.albumName, !albumName.isEmpty {
+            info[MPMediaItemPropertyAlbumTitle] = albumName
+        }
+        if let currentIndex = queue.currentIndex {
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = currentIndex
+            info[MPNowPlayingInfoPropertyPlaybackQueueCount] = queue.tracks.count
+        }
         if let nowPlayingArtwork {
             info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
         }
@@ -3420,37 +7059,59 @@ final class PlayerStore: ObservableObject {
 
     private func loadNowPlayingArtwork(for track: Track) {
         guard nowPlayingArtwork == nil else { return }
-        let urls = [track.largeArtwork, track.artwork]
+        artworkTask = Task { [weak self] in
+            guard let self else { return }
+            guard let artwork = await downloadNowPlayingArtwork(
+                for: track,
+                reportsErrors: true
+            ), !Task.isCancelled,
+                  currentTrack?.id == track.id else {
+                if currentTrack?.id == track.id { artworkTask = nil }
+                return
+            }
+            artworkCache.setObject(
+                artwork,
+                forKey: Self.artworkCacheKey(for: track)
+            )
+            setNowPlayingArtwork(artwork)
+            artworkTask = nil
+            updateNowPlaying()
+        }
+    }
+
+    private func downloadNowPlayingArtwork(
+        for track: Track,
+        reportsErrors: Bool
+    ) async -> MPMediaItemArtwork? {
+        // Prefer the catalog image. It is already large enough for car and
+        // lock-screen surfaces, and arrives much sooner than the 1200px
+        // fallback on constrained Bluetooth/cellular sessions.
+        let urls = [track.artwork, track.largeArtwork]
             .compactMap { $0 }
             .reduce(into: [URL]()) { result, url in
                 if !result.contains(url) { result.append(url) }
             }
-        guard !urls.isEmpty else { return }
-        artworkTask = Task { [weak self] in
-            guard let self else { return }
-            for url in urls {
-                do {
-                    var request = URLRequest(url: url, timeoutInterval: 30)
-                    request.httpShouldHandleCookies = false
-                    let (data, response) = try await artworkSession.data(for: request)
-                    try Task.checkCancellation()
-                    guard let http = response as? HTTPURLResponse,
-                          (200...299).contains(http.statusCode) else { continue }
+        for url in urls {
+            do {
+                var request = URLRequest(url: url, timeoutInterval: 30)
+                request.httpShouldHandleCookies = false
+                let (data, response) = try await artworkSession.data(for: request)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode) else { continue }
 #if canImport(UIKit)
-                    guard let image = UIImage(data: data) else { continue }
+                guard let image = UIImage(data: data) else { continue }
 #elseif canImport(AppKit)
-                    guard let image = NSImage(data: data) else { continue }
+                guard let image = NSImage(data: data) else { continue }
 #endif
-                    guard currentTrack?.id == track.id else { return }
-                    let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    artworkCache.setObject(artwork, forKey: track.id as NSString)
-                    nowPlayingArtwork = artwork
-                    artworkTask = nil
-                    updateNowPlaying()
-                    return
-                } catch is CancellationError {
-                    return
-                } catch {
+                let squareImage = centerCroppedSquare(image)
+                return MPMediaItemArtwork(boundsSize: squareImage.size) { _ in
+                    squareImage
+                }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                if reportsErrors {
                     Self.logger.error("Artwork download failed: \(error.localizedDescription, privacy: .public)")
                     AppErrorReporter.record(
                         error,
@@ -3460,7 +7121,371 @@ final class PlayerStore: ObservableObject {
                     )
                 }
             }
-            if currentTrack?.id == track.id { artworkTask = nil }
         }
+        return nil
+    }
+
+    private static func artworkCacheKey(for track: Track) -> NSString {
+        "\(track.id)\u{1F}\(track.artworkURL)" as NSString
+    }
+
+    /// MediaPlayer's persistent ID is numeric. FNV-1a gives every YouTube
+    /// content ID the same stable value across app launches, unlike Hasher.
+    static func nowPlayingPersistentID(for contentIdentifier: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in contentIdentifier.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
+    }
+
+    private func setNowPlayingArtwork(_ artwork: MPMediaItemArtwork?) {
+        nowPlayingArtwork = artwork
+#if canImport(UIKit)
+        guard let sourceImage = artwork?.image(
+            at: CGSize(width: 112, height: 112)
+        ) else {
+            companionArtworkData = nil
+            return
+        }
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(
+            size: CGSize(width: 112, height: 112),
+            format: format
+        ).image { _ in
+            sourceImage.draw(in: CGRect(x: 0, y: 0, width: 112, height: 112))
+        }
+        companionArtworkData = image.jpegData(compressionQuality: 0.72)
+#else
+        companionArtworkData = nil
+#endif
+    }
+}
+
+extension PlayerStore {
+    /// Preserve quality ordering inside each delivery group. EQ compatibility
+    /// must not accidentally turn Data Saver into the highest-bitrate choice.
+    static func equalizerOrderedStreams(
+        _ streams: [AudioStream],
+        quality: AudioQualityPreference,
+        equalizerEnabled: Bool
+    ) -> [AudioStream] {
+        let ordered = quality.ordered(streams)
+        guard equalizerEnabled else { return ordered }
+        return ordered.filter { $0.delivery == .progressive }
+            + ordered.filter { $0.delivery != .progressive }
+    }
+
+    private func observeEqualizer() {
+        equalizer.$effectiveProfile
+            .sink { [weak self] _ in
+                // @Published emits before storage changes. Read the committed
+                // profile on the actor, including its latest output identity.
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let profile = self.equalizer.effectiveProfile
+                    let key = "\(profile?.outputID ?? "none")|\(profile?.isEnabled == true)"
+                    if key != self.equalizerRouteKey {
+                        self.equalizerRouteKey = key
+                        self.cancelEqualizerConversion(resetAttempt: false)
+                        self.equalizerConversionAttempt = nil
+                    }
+                    for processing in self.equalizerItems.objectEnumerator()?.allObjects as? [EqualizerItemProcessing] ?? [] {
+                        self.updateEqualizerProcessor(processing.processor)
+                    }
+                    self.reconcileEqualizerPlayback()
+                    self.requestPlayerPlayback()
+                }
+            }
+            .store(in: &playerObservers)
+    }
+
+    private func updateEqualizerProcessor(_ processor: EqualizerAudioProcessor) {
+        let profile = equalizer.effectiveProfile
+        processor.update(
+            enabled: profile?.isEnabled == true,
+            bandGains: (profile?.bandGains ?? Array(repeating: 0, count: EqualizerProfile.frequencies.count)).map { NSNumber(value: $0) },
+            preamp: profile?.preampDB ?? 0
+        )
+    }
+
+    @discardableResult
+    private func prepareEqualizer(for item: AVPlayerItem) -> EqualizerItemProcessing {
+        if let existing = equalizerItems.object(forKey: item) { return existing }
+        let processing = EqualizerItemProcessing()
+        updateEqualizerProcessor(processing.processor)
+        equalizerItems.setObject(processing, forKey: item)
+        processing.trackLoadingTask = Task { @MainActor [weak self, weak item, weak processing] in
+            guard let item, let processing else { return }
+            do {
+                let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+                try Task.checkCancellation()
+                guard !processing.isUnavailable else { return }
+                guard let track = tracks.first,
+                      let mix = processing.processor.makeAudioMix(for: track) else {
+                    throw PlaybackPreparationError.invalidStream
+                }
+                self?.updateEqualizerProcessor(processing.processor)
+                item.audioMix = mix
+                processing.isPrepared = true
+            } catch {
+                processing.isUnavailable = true
+            }
+        }
+        processing.preparation = Task { @MainActor [weak self, weak item, weak processing] in
+            guard let processing else { return false }
+            let deadline = ProcessInfo.processInfo.systemUptime + 4
+            while !processing.isPrepared, !processing.isUnavailable,
+                  ProcessInfo.processInfo.systemUptime < deadline, !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 25_000_000) }
+                catch { break }
+            }
+            if !processing.isPrepared {
+                processing.isUnavailable = true
+                processing.trackLoadingTask?.cancel()
+            }
+            if let self, self.player.currentItem === item {
+                self.refreshEqualizerStatus()
+                self.requestPlayerPlayback()
+            }
+            return processing.isPrepared
+        }
+        return processing
+    }
+
+    private func refreshEqualizerStatus() {
+        let text: String
+        if equalizer.activeOutput == nil {
+            text = "Connect an audio output to preview the equalizer."
+        } else if currentTrack == nil || !acceptsLocalPlaybackCommands {
+            text = "Play a song on this device to preview the equalizer."
+        } else if equalizer.effectiveProfile?.isEnabled != true {
+            text = "Equalizer is off for this output."
+        } else if equalizerConversionTask != nil || equalizerSwapInProgress {
+            text = "Preparing live preview… Playback may briefly rebuffer."
+        } else if let item = player.currentItem,
+                  let processing = equalizerItems.object(forKey: item) {
+            if processing.isUnavailable || processing.processor.hasUnsupportedAudioFormat {
+                text = "Equalizer unavailable for this song."
+            } else if !processing.isPrepared {
+                text = "Preparing live preview…"
+            } else if isPlaying {
+                text = processing.processor.hasPreparedAudio
+                    ? "Adjustments are playing live on this output."
+                    : "Preparing live preview…"
+            } else {
+                text = "Resume the song to hear your adjustments."
+            }
+        } else {
+            text = "Equalizer unavailable for this song."
+        }
+        if equalizerStatusText != text { equalizerStatusText = text }
+    }
+
+    private func reconcileEqualizerPlayback() {
+        refreshEqualizerStatus()
+        guard equalizer.effectiveProfile?.isEnabled == true,
+              acceptsLocalPlaybackCommands, wantsPlayback, !equalizerSwapInProgress,
+              equalizerConversionTask == nil,
+              activePlaybackDiagnostics?.delivery == .hls,
+              let item = player.currentItem, item.status == .readyToPlay,
+              let track = currentTrack,
+              let outputID = equalizer.activeOutput?.id else { return }
+        let attempt = "\(playbackRequestID)|\(ObjectIdentifier(item))|\(outputID)|\(playbackCacheGeneration)"
+        guard attempt != equalizerConversionAttempt else { return }
+        equalizerConversionAttempt = attempt
+        let conversionID = UUID()
+        equalizerConversionID = conversionID
+        let requestID = playbackRequestID
+        let generation = playbackCacheGeneration
+        equalizerConversionTask = Task { @MainActor [weak self, weak item] in
+            guard let self, let item else { return }
+            var candidate: PlayerItemBundle?
+            do {
+                let prepared = try await self.resolvePlayback(
+                    for: track, traceID: nil, requiredDelivery: .progressive
+                )
+                try Task.checkCancellation()
+                let bundle = self.makePlayerItemBundle(
+                    prepared, for: track, reportsResourceLoaderFailures: false
+                )
+                candidate = bundle
+                let processing = self.prepareEqualizer(for: bundle.item)
+                guard await processing.preparation?.value == true else {
+                    throw PlaybackPreparationError.invalidStream
+                }
+                try Task.checkCancellation()
+                guard self.equalizerConversionID == conversionID,
+                      self.playbackRequestID == requestID,
+                      self.playbackCacheGeneration == generation,
+                      self.player.currentItem === item,
+                      self.equalizer.activeOutput?.id == outputID,
+                      self.equalizer.effectiveProfile?.isEnabled == true,
+                      self.acceptsLocalPlaybackCommands else {
+                    throw CancellationError()
+                }
+                await self.commitEqualizerReplacement(
+                    bundle, prepared: prepared, original: item, id: conversionID
+                )
+            } catch {
+                if self.player.currentItem !== candidate?.item {
+                    candidate?.resourceLoader?.invalidate()
+                }
+            }
+            guard self.equalizerConversionID == conversionID else { return }
+            self.equalizerConversionID = nil
+            self.equalizerConversionTask = nil
+            self.refreshEqualizerStatus()
+        }
+        refreshEqualizerStatus()
+    }
+
+    private func commitEqualizerReplacement(
+        _ bundle: PlayerItemBundle,
+        prepared: PreparedPlayback,
+        original: AVPlayerItem,
+        id: UUID
+    ) async {
+        // Capture at commit, after networking: the user may have listened for
+        // several seconds while the compatible stream was being prepared.
+        creditPlaybackThroughCurrentTimeIfNeeded()
+        let position = currentPlaybackElapsed()
+        let replacement = EqualizerItemReplacement(
+            id: id, originalItem: original, candidate: bundle,
+            originalResourceLoader: activeResourceLoader,
+            originalCachedMediaFile: activeCachedMediaFile,
+            originalDiagnostics: activePlaybackDiagnostics,
+            position: position
+        )
+        equalizerReplacement = replacement
+        equalizerReplacementTimeout?.cancel()
+        equalizerReplacementTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) }
+            catch { return }
+            guard let self, self.equalizerReplacement?.id == id else { return }
+            self.cancelEqualizerConversion(resetAttempt: false)
+        }
+        listeningSeekRequestID = UUID()
+        listeningSession.beginSeek()
+        player.pause()
+        isLoading = wantsPlayback
+        discardPreparedSuccessor()
+        itemObservers.removeAll()
+        player.replaceCurrentItem(with: bundle.item)
+        observe(bundle.item)
+        let finished = await seekPlayerExactly(to: position)
+        guard equalizerReplacement?.id == id,
+              player.currentItem === bundle.item else { return }
+        guard finished, bundle.item.status != .failed else {
+            cancelEqualizerConversion(resetAttempt: false)
+            return
+        }
+        activeResourceLoader = bundle.resourceLoader
+        activeCachedMediaFile = bundle.cachedMediaFile
+        activePlaybackDiagnostics = bundle.diagnostics
+        activeLoudnessDb = prepared.source.loudnessDb
+        audioQualityLabel = prepared.source.audioQualityLabel
+        resolvedPlaybackDuration = prepared.source.duration
+        player.automaticallyWaitsToMinimizeStalling = false
+        applyEffectiveVolume()
+        listeningSession.endSeek(at: player.currentTime().seconds)
+        equalizerReplacement = nil
+        equalizerReplacementTimeout?.cancel()
+        equalizerReplacementTimeout = nil
+        replacement.originalResourceLoader?.invalidate()
+        samplePlaybackProgress(at: player.currentTime(), publishesUI: true)
+        playbackPositionDiscontinuityRevision &+= 1
+        reconcilePreparedSuccessor()
+        requestPlayerPlayback()
+        isLoading = wantsPlayback && player.timeControlStatus != .playing
+        updateNowPlaying()
+    }
+
+    /// Restore synchronously before a newer command sees the player. The seek
+    /// completion gates resume and cannot restore over another track/handoff.
+    private func cancelEqualizerConversion(resetAttempt: Bool = true) {
+        if resetAttempt, equalizerConversionTask != nil {
+            equalizerConversionAttempt = nil
+        }
+        equalizerConversionTask?.cancel()
+        equalizerConversionTask = nil
+        equalizerConversionID = nil
+        guard let replacement = equalizerReplacement else { return }
+        equalizerReplacementTimeout?.cancel()
+        equalizerReplacementTimeout = nil
+        equalizerReplacement = nil
+        guard player.currentItem === replacement.candidate.item else {
+            replacement.candidate.resourceLoader?.invalidate()
+            return
+        }
+        equalizerRollbackID = replacement.id
+        equalizerRollbackPosition = replacement.position
+        let rollbackSeekID = UUID()
+        listeningSeekRequestID = rollbackSeekID
+        equalizerReplacementTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 8_000_000_000) }
+            catch { return }
+            self?.failEqualizerRollback(id: replacement.id)
+        }
+        player.pause()
+        itemObservers.removeAll()
+        player.replaceCurrentItem(with: replacement.originalItem)
+        activeResourceLoader = replacement.originalResourceLoader
+        activeCachedMediaFile = replacement.originalCachedMediaFile
+        activePlaybackDiagnostics = replacement.originalDiagnostics
+        replacement.candidate.resourceLoader?.invalidate()
+        observe(replacement.originalItem)
+        player.seek(
+            to: CMTime(seconds: replacement.position, preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.equalizerRollbackID == replacement.id,
+                      self.listeningSeekRequestID == rollbackSeekID else { return }
+                guard finished else {
+                    self.failEqualizerRollback(id: replacement.id)
+                    return
+                }
+                self.equalizerRollbackID = nil
+                self.equalizerRollbackPosition = nil
+                self.equalizerReplacementTimeout?.cancel()
+                self.equalizerReplacementTimeout = nil
+                guard self.player.currentItem === replacement.originalItem else { return }
+                self.listeningSession.endSeek(at: self.player.currentTime().seconds)
+                self.samplePlaybackProgress(at: self.player.currentTime(), publishesUI: true)
+                self.reconcilePreparedSuccessor()
+                self.requestPlayerPlayback()
+                self.isLoading = self.wantsPlayback && self.player.timeControlStatus != .playing
+                self.updateNowPlaying()
+            }
+        }
+    }
+
+    private func handleEqualizerReplacementFailure() {
+        if let rollbackID = equalizerRollbackID {
+            failEqualizerRollback(id: rollbackID)
+        } else {
+            cancelEqualizerConversion(resetAttempt: false)
+        }
+    }
+
+    private func failEqualizerRollback(id: UUID) {
+        guard equalizerRollbackID == id else { return }
+        equalizerRollbackID = nil
+        equalizerRollbackPosition = nil
+        equalizerReplacementTimeout?.cancel()
+        equalizerReplacementTimeout = nil
+        listeningSession.rebaseline()
+        wantsPlayback = false
+        player.pause()
+        player.currentItem?.cancelPendingSeeks()
+        isLoading = false
+        isPlaying = false
+        errorMessage = "Unable to restore the song’s position after equalizer preview. Tap Play to retry."
+        refreshEqualizerStatus()
+        updateNowPlaying()
     }
 }

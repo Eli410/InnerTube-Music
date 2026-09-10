@@ -91,7 +91,16 @@ final class TVCompanionProtocolTests: XCTestCase {
             ]
         )
         let lyrics = TVCompanionLyrics(
-            lines: [line],
+            lines: [
+                line,
+                TVCompanionLyricLine(
+                    index: 1,
+                    text: "Next line",
+                    startTime: 7,
+                    endTime: 9,
+                    words: []
+                )
+            ],
             precision: "word",
             source: "test",
             language: "en"
@@ -100,6 +109,8 @@ final class TVCompanionProtocolTests: XCTestCase {
         XCTAssertNil(lyrics.activeLineIndex(at: 1.9))
         XCTAssertEqual(lyrics.activeLineIndex(at: 4), 0)
         XCTAssertEqual(line.activeWordIndex(at: 4), 1)
-        XCTAssertNil(lyrics.activeLineIndex(at: 5))
+        XCTAssertNil(lyrics.activeLineIndex(at: 6))
+        XCTAssertEqual(lyrics.activeLineIndex(at: 7), 1)
+        XCTAssertNil(lyrics.activeLineIndex(at: 10))
     }
 }

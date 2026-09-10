@@ -4,8 +4,22 @@ struct TrackRow: View {
     let track: Track
     let isFavorite: Bool
     let playAction: () -> Void
-    let favoriteAction: () -> Void
+    let favoriteAction: (() -> Void)?
     let queueAction: () -> Void
+
+    init(
+        track: Track,
+        isFavorite: Bool = false,
+        playAction: @escaping () -> Void,
+        favoriteAction: (() -> Void)? = nil,
+        queueAction: @escaping () -> Void
+    ) {
+        self.track = track
+        self.isFavorite = isFavorite
+        self.playAction = playAction
+        self.favoriteAction = favoriteAction
+        self.queueAction = queueAction
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -47,18 +61,20 @@ struct TrackRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Add \(track.title) to queue")
 
-            Button {
-                AppHaptics.selection()
-                favoriteAction()
-            } label: {
-                Image(systemName: isFavorite ? "heart.fill" : "heart")
-                    .foregroundStyle(isFavorite ? Color.innerTubeAccent : .secondary)
-                    .contentShape(Rectangle())
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+            if let favoriteAction {
+                Button {
+                    AppHaptics.selection()
+                    favoriteAction()
+                } label: {
+                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .foregroundStyle(isFavorite ? Color.innerTubeAccent : .secondary)
+                        .contentShape(Rectangle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite ? "Remove \(track.title) from library" : "Add \(track.title) to library")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isFavorite ? "Remove \(track.title) from library" : "Add \(track.title) to library")
         }
         .padding(.vertical, 4)
     }
@@ -67,21 +83,26 @@ struct TrackRow: View {
 struct ArtworkView: View {
     let url: URL?
     var cornerRadius: CGFloat = 16
-    var contentMode: ContentMode = .fill
 
     var body: some View {
-        AsyncImage(url: url) { phase in
-            if let image = phase.image {
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-            } else {
-                ZStack {
-                    LinearGradient(colors: [.innerTubeAccent.opacity(0.7), .blue.opacity(0.4)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: "music.note").foregroundStyle(.white.opacity(0.8))
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            LinearGradient(colors: [.innerTubeAccent.opacity(0.7), .blue.opacity(0.4)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            Image(systemName: "music.note").foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
                 }
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+            // The square canvas owns layout; the loaded image can only render
+            // inside it and therefore cannot expand a grid or row.
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
     }
 }

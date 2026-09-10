@@ -13,23 +13,20 @@ enum HomeRecommendationProfileBuilder {
         limit: Int = 20
     ) -> [Track] {
         guard limit > 0 else { return [] }
+        _ = now
         let intentionalRecords = historyRecords.filter(\.contributesToTasteProfile)
         let recentTracks = intentionalRecords.sorted { left, right in
-            if left.lastListenedAt != right.lastListenedAt {
-                return left.lastListenedAt > right.lastListenedAt
+            let leftDate = left.lastIntentionalListenedAt ?? .distantPast
+            let rightDate = right.lastIntentionalListenedAt ?? .distantPast
+            if leftDate != rightDate {
+                return leftDate > rightDate
             }
             return left.track.id < right.track.id
         }.map(\.track)
-        let rotationTracks = ListeningHistoryStore.rotationRecords(
-            from: intentionalRecords,
-            limit: limit,
-            now: now
-        ).map(\.track)
-        let sources = [unique(favorites), recentTracks, rotationTracks]
+        let sources = [unique(favorites), recentTracks]
 
-        // Interleave explicit favorites, current listening, and enduring taste.
-        // That keeps every kind of signal represented across the 12 seeds that
-        // are sampled later instead of letting lifetime play count own the list.
+        // Recommendation seeds come only from explicit signals. Rotation
+        // consumption changes its cohort without retraining this profile.
         var ordered: [Track] = []
         var seenIDs = Set<String>()
         let maximumSourceCount = sources.map(\.count).max() ?? 0
@@ -341,6 +338,366 @@ final class HomeRecommendationsStore: ObservableObject {
                 error,
                 source: "Home Recommendations",
                 message: "Unable to save recommendations."
+            )
+        }
+    }
+}
+
+enum ArtistMixQueueBuilder {
+    static let directTrackLimit = 4
+
+    static func makeQueue(
+        profile: ArtistListeningProfile,
+        catalogTracks: [Track],
+        familiarTracks: [Track],
+        historyRecords: [ListeningRecord],
+        recentExposureIDs: [String],
+        limit: Int = directTrackLimit
+    ) -> [Track] {
+        guard limit > 0 else { return [] }
+
+        let profileArtistKeys = Set([profile.id]).union(
+            profile.tracks.flatMap { ListeningHistoryStore.artistKeys(for: $0) }
+        )
+        func belongsToArtist(_ track: Track) -> Bool {
+            let keys = ListeningHistoryStore.artistKeys(for: track)
+            return !keys.isEmpty && !keys.isDisjoint(with: profileArtistKeys)
+        }
+
+        let directCandidates = catalogTracks.filter(belongsToArtist)
+            + familiarTracks.filter(belongsToArtist)
+            + profile.tracks
+        var uniqueTracks: [Track] = []
+        var seenTrackIDs = Set<String>()
+        var seenSongKeys = Set<String>()
+        for track in directCandidates {
+            let trackID = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trackID.isEmpty, !title.isEmpty else { continue }
+            let songKey = AutomixCanonicalIdentity.songKey(for: track)
+            guard seenTrackIDs.insert(trackID).inserted,
+                  seenSongKeys.insert(songKey).inserted else { continue }
+            uniqueTracks.append(track)
+        }
+
+        var exposureRanks: [String: Int] = [:]
+        for (offset, trackID) in recentExposureIDs.enumerated() {
+            exposureRanks[trackID] = offset
+        }
+        var lastListenedBySongKey: [String: Date] = [:]
+        var lastListenedByTrackID: [String: Date] = [:]
+        for record in historyRecords {
+            lastListenedByTrackID[record.track.id] = max(
+                lastListenedByTrackID[record.track.id] ?? .distantPast,
+                record.lastListenedAt
+            )
+            let songKey = AutomixCanonicalIdentity.songKey(for: record.track)
+            lastListenedBySongKey[songKey] = max(
+                lastListenedBySongKey[songKey] ?? .distantPast,
+                record.lastListenedAt
+            )
+        }
+        let sourceRanks = Dictionary(
+            uniqueKeysWithValues: uniqueTracks.enumerated().map { ($0.element.id, $0.offset) }
+        )
+
+        return Array(uniqueTracks.sorted { left, right in
+            let leftExposure = exposureRanks[left.id]
+            let rightExposure = exposureRanks[right.id]
+            if (leftExposure == nil) != (rightExposure == nil) {
+                return leftExposure == nil
+            }
+            if let leftExposure, let rightExposure, leftExposure != rightExposure {
+                return leftExposure < rightExposure
+            }
+
+            let leftListened = lastListenedByTrackID[left.id]
+                ?? lastListenedBySongKey[AutomixCanonicalIdentity.songKey(for: left)]
+            let rightListened = lastListenedByTrackID[right.id]
+                ?? lastListenedBySongKey[AutomixCanonicalIdentity.songKey(for: right)]
+            if (leftListened == nil) != (rightListened == nil) {
+                return leftListened == nil
+            }
+            if let leftListened, let rightListened, leftListened != rightListened {
+                return leftListened < rightListened
+            }
+
+            let leftSourceRank = sourceRanks[left.id] ?? .max
+            let rightSourceRank = sourceRanks[right.id] ?? .max
+            if leftSourceRank != rightSourceRank { return leftSourceRank < rightSourceRank }
+            return left.id < right.id
+        }.prefix(limit))
+    }
+
+    static func recordingExposure(
+        _ queue: [Track],
+        in recentExposureIDs: [String],
+        limit: Int = 12
+    ) -> [String] {
+        guard limit > 0, !queue.isEmpty else {
+            return Array(recentExposureIDs.suffix(max(limit, 0)))
+        }
+
+        // Record the lead last so, once every candidate has been exposed, the
+        // next launch starts with the following song instead of repeating it.
+        let exposureOrder = Array(queue.dropFirst()) + [queue[0]]
+        var updated = recentExposureIDs
+        for track in exposureOrder {
+            updated.removeAll { $0 == track.id }
+            updated.append(track.id)
+        }
+        return Array(updated.suffix(limit))
+    }
+}
+
+@MainActor
+final class ArtistMixStore: ObservableObject {
+    @Published private(set) var loadingProfileIDs = Set<String>()
+    @Published private(set) var failedProfileIDs = Set<String>()
+
+    private struct CatalogSnapshot: Codable, Equatable {
+        let artistID: String
+        var fetchedAt: Date
+        var lastAccessedAt: Date
+        var tracks: [Track]
+    }
+
+    private struct PersistedState: Codable {
+        var catalogs: [String: CatalogSnapshot]
+        var recentExposureIDs: [String: [String]]
+    }
+
+    private static let catalogTTL: TimeInterval = 24 * 60 * 60
+    private static let catalogTrackLimit = 40
+    private static let catalogCountLimit = 24
+    private static let exposureLimit = 12
+    private static let preloadConcurrency = 3
+
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let now: () -> Date
+    private let artistDetailLoader: @MainActor (String, String) async throws -> ArtistDetail
+    private var catalogs: [String: CatalogSnapshot] = [:]
+    private var recentExposureIDs: [String: [String]] = [:]
+    private var activeCatalogTasks: [String: Task<[Track], Error>] = [:]
+
+    convenience init(
+        youtube: YouTubeService,
+        defaults: UserDefaults = .standard,
+        storageKey: String = "com.eli.innertubemusic.artistMixes.v1"
+    ) {
+        self.init(
+            defaults: defaults,
+            storageKey: storageKey,
+            artistDetailLoader: { artistID, fallbackName in
+                try await youtube.artistDetails(
+                    for: artistID,
+                    fallbackSubtitle: fallbackName
+                )
+            }
+        )
+    }
+
+    init(
+        defaults: UserDefaults,
+        storageKey: String,
+        now: @escaping () -> Date = Date.init,
+        artistDetailLoader: @escaping @MainActor (String, String) async throws -> ArtistDetail
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        self.now = now
+        self.artistDetailLoader = artistDetailLoader
+        loadState()
+    }
+
+    func prepare(
+        profiles: [ArtistListeningProfile],
+        force: Bool = false
+    ) async {
+        let loadableProfiles = profiles.filter { profile in
+            guard profile.artistID != nil else { return false }
+            return force || catalogNeedsRefresh(for: profile)
+        }
+        guard !loadableProfiles.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            var nextIndex = 0
+            let initialCount = min(Self.preloadConcurrency, loadableProfiles.count)
+            for _ in 0..<initialCount {
+                let profile = loadableProfiles[nextIndex]
+                nextIndex += 1
+                group.addTask { [weak self] in
+                    await self?.refreshCatalog(for: profile, force: force)
+                }
+            }
+
+            while await group.next() != nil {
+                guard loadableProfiles.indices.contains(nextIndex) else { continue }
+                let profile = loadableProfiles[nextIndex]
+                nextIndex += 1
+                group.addTask { [weak self] in
+                    await self?.refreshCatalog(for: profile, force: force)
+                }
+            }
+        }
+    }
+
+    func queue(
+        for profile: ArtistListeningProfile,
+        historyRecords: [ListeningRecord],
+        familiarTracks: [Track]
+    ) async -> [Track] {
+        if catalogs[profile.id] == nil {
+            await refreshCatalog(for: profile, force: false)
+        } else if catalogNeedsRefresh(for: profile) {
+            Task { [weak self] in
+                await self?.refreshCatalog(for: profile, force: true)
+            }
+        }
+
+        let queue = ArtistMixQueueBuilder.makeQueue(
+            profile: profile,
+            catalogTracks: catalogs[profile.id]?.tracks ?? [],
+            familiarTracks: familiarTracks,
+            historyRecords: historyRecords,
+            recentExposureIDs: recentExposureIDs[profile.id] ?? []
+        )
+        guard !queue.isEmpty else { return [] }
+
+        recentExposureIDs[profile.id] = ArtistMixQueueBuilder.recordingExposure(
+            queue,
+            in: recentExposureIDs[profile.id] ?? [],
+            limit: Self.exposureLimit
+        )
+        if var catalog = catalogs[profile.id] {
+            catalog.lastAccessedAt = now()
+            catalogs[profile.id] = catalog
+        }
+        persistState()
+        return queue
+    }
+
+    func isLoading(_ profile: ArtistListeningProfile) -> Bool {
+        loadingProfileIDs.contains(profile.id)
+    }
+
+    func didFail(_ profile: ArtistListeningProfile) -> Bool {
+        failedProfileIDs.contains(profile.id)
+    }
+
+    func catalogSongCount(for profile: ArtistListeningProfile) -> Int? {
+        catalogs[profile.id]?.tracks.count
+    }
+
+    private func catalogNeedsRefresh(for profile: ArtistListeningProfile) -> Bool {
+        guard let catalog = catalogs[profile.id],
+              catalog.artistID == profile.artistID else { return true }
+        return now().timeIntervalSince(catalog.fetchedAt) >= Self.catalogTTL
+    }
+
+    private func refreshCatalog(
+        for profile: ArtistListeningProfile,
+        force: Bool
+    ) async {
+        guard let artistID = profile.artistID, !artistID.isEmpty else { return }
+        if !force, !catalogNeedsRefresh(for: profile) { return }
+
+        if let activeTask = activeCatalogTasks[profile.id] {
+            _ = try? await activeTask.value
+            return
+        }
+
+        loadingProfileIDs.insert(profile.id)
+        failedProfileIDs.remove(profile.id)
+        let loader = artistDetailLoader
+        let task = Task { @MainActor in
+            let detail = try await loader(artistID, profile.name)
+            let source = detail.allSongs.isEmpty ? detail.popularSongs : detail.allSongs
+            var seenIDs = Set<String>()
+            return Array(source.filter { track in
+                !track.id.isEmpty && seenIDs.insert(track.id).inserted
+            }.prefix(Self.catalogTrackLimit))
+        }
+        activeCatalogTasks[profile.id] = task
+
+        defer {
+            activeCatalogTasks[profile.id] = nil
+            loadingProfileIDs.remove(profile.id)
+        }
+
+        do {
+            let tracks = try await task.value
+            let timestamp = now()
+            catalogs[profile.id] = CatalogSnapshot(
+                artistID: artistID,
+                fetchedAt: timestamp,
+                lastAccessedAt: timestamp,
+                tracks: tracks
+            )
+            failedProfileIDs.remove(profile.id)
+            pruneCatalogs()
+            persistState()
+        } catch is CancellationError {
+        } catch {
+            if catalogs[profile.id] == nil {
+                failedProfileIDs.insert(profile.id)
+            }
+            AppErrorReporter.record(
+                error,
+                source: "Artist Mixes",
+                message: "Unable to refresh \(profile.name) Mix."
+            )
+        }
+    }
+
+    private func pruneCatalogs() {
+        guard catalogs.count > Self.catalogCountLimit else { return }
+        let retainedKeys = Set(catalogs.sorted { left, right in
+            if left.value.lastAccessedAt != right.value.lastAccessedAt {
+                return left.value.lastAccessedAt > right.value.lastAccessedAt
+            }
+            return left.key < right.key
+        }.prefix(Self.catalogCountLimit).map(\.key))
+        catalogs = catalogs.filter { retainedKeys.contains($0.key) }
+    }
+
+    private func loadState() {
+        guard let data = defaults.data(forKey: storageKey) else { return }
+        do {
+            let state = try JSONDecoder().decode(PersistedState.self, from: data)
+            catalogs = state.catalogs.mapValues { catalog in
+                var trimmed = catalog
+                trimmed.tracks = Array(catalog.tracks.prefix(Self.catalogTrackLimit))
+                return trimmed
+            }
+            recentExposureIDs = state.recentExposureIDs.mapValues {
+                Array($0.suffix(Self.exposureLimit))
+            }
+            pruneCatalogs()
+        } catch {
+            AppErrorReporter.record(
+                error,
+                source: "Artist Mixes",
+                message: "Unable to load saved artist mixes."
+            )
+        }
+    }
+
+    private func persistState() {
+        do {
+            defaults.set(
+                try JSONEncoder().encode(PersistedState(
+                    catalogs: catalogs,
+                    recentExposureIDs: recentExposureIDs
+                )),
+                forKey: storageKey
+            )
+        } catch {
+            AppErrorReporter.record(
+                error,
+                source: "Artist Mixes",
+                message: "Unable to save artist mixes."
             )
         }
     }

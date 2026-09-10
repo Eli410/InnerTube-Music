@@ -5,6 +5,7 @@ options:
     iOS: "17.0"
     tvOS: "17.0"
     macOS: "14.0"
+    watchOS: "10.0"
   xcodeVersion: "26.0"
 settings:
   base:
@@ -23,16 +24,20 @@ targets:
         buildPhase: resources
       - path: InnerTubeMusicShared
     dependencies:
-      - target: InnerTubeMusicIntents
+      - target: InnerTubeMusicWatch
         embed: true
       - target: InnerTubeMusicLyricsWidget
         embed: true
       - framework: Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework
         embed: true
       - sdk: CarPlay.framework
+      - sdk: MediaToolbox.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CloudKit.framework
       - sdk: Intents.framework
       - sdk: Network.framework
       - sdk: Security.framework
+      - sdk: WatchConnectivity.framework
       - sdk: WidgetKit.framework
     postBuildScripts:
       - name: Prepare Discord dSYM
@@ -45,6 +50,7 @@ targets:
         basedOnDependencyAnalysis: true
     settings:
       base:
+        DEVELOPMENT_TEAM: KPAFTUKTFY
         PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic
         PRODUCT_MODULE_NAME: InnerTubeMusic
         PRODUCT_NAME: "InnerTube Music"
@@ -80,17 +86,31 @@ targets:
     type: application
     platform: macOS
     dependencies:
+      - sdk: CloudKit.framework
       - sdk: MediaPlayer.framework
+      - sdk: MediaToolbox.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
     sources:
       - path: InnerTubeMusicMac
         excludes:
           - Info.plist
           - InnerTubeMusicMac.entitlements
       - path: InnerTubeMusic/Models/Artist.swift
+      - path: InnerTubeMusic/Audio
+      - path: InnerTubeMusic/Models/EqualizerProfile.swift
+      - path: InnerTubeMusic/Stores/EqualizerStore.swift
+      - path: InnerTubeMusic/Services/AudioOutputDeviceProvider.swift
+      - path: InnerTubeMusic/Views/EqualizerView.swift
       - path: InnerTubeMusic/Models/AutomixSelection.swift
       - path: InnerTubeMusic/Models/SyncedLyrics.swift
       - path: InnerTubeMusic/Models/Track.swift
+      - path: InnerTubeMusic/Models/PlaybackTransferSnapshot.swift
+      - path: InnerTubeMusic/Services/CloudPlaybackSessionStore.swift
       - path: InnerTubeMusic/Services/LyricsService.swift
+      - path: InnerTubeMusic/Services/PlaybackHandoffCoordinator.swift
+      - path: InnerTubeMusic/Services/PlaybackHandoffModels.swift
+      - path: InnerTubeMusic/Services/PlaybackHandoffStream.swift
       - path: InnerTubeMusic/Services/ProgressiveMediaResourceLoader.swift
       - path: InnerTubeMusic/Services/YouTubeService.swift
       - path: InnerTubeMusic/Stores/AppSettingsStore.swift
@@ -106,6 +126,7 @@ targets:
         buildPhase: resources
     settings:
       base:
+        DEVELOPMENT_TEAM: KPAFTUKTFY
         PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic
         PRODUCT_MODULE_NAME: InnerTubeMusicMac
         PRODUCT_NAME: "InnerTube Music"
@@ -115,6 +136,45 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ENABLE_APP_SANDBOX: YES
         ENABLE_HARDENED_RUNTIME: YES
+        SWIFT_OBJC_BRIDGING_HEADER: InnerTubeMusicMac/App/MacAudio-Bridging-Header.h
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+  InnerTubeMusicWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: InnerTubeMusicWatch
+      - path: InnerTubeMusicShared/WatchCompanionProtocol.swift
+    dependencies:
+      - sdk: SwiftUI.framework
+      - sdk: WatchConnectivity.framework
+    preBuildScripts:
+      - name: Verify Watch companion isolation
+        script: /bin/sh "$SRCROOT/scripts/verify-watch-companion-isolation.sh"
+        inputFiles:
+          - $(SRCROOT)/scripts/verify-watch-companion-isolation.sh
+          - $(SRCROOT)/InnerTubeMusicWatch
+          - $(SRCROOT)/InnerTubeMusicWatch/InnerTubeMusicWatchApp.swift
+          - $(SRCROOT)/InnerTubeMusicWatch/WatchCompanionStore.swift
+          - $(SRCROOT)/InnerTubeMusicWatch/WatchMainView.swift
+          - $(SRCROOT)/InnerTubeMusicShared/WatchCompanionProtocol.swift
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        DEVELOPMENT_TEAM: KPAFTUKTFY
+        PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic.watchkitapp
+        PRODUCT_MODULE_NAME: InnerTubeMusicWatch
+        PRODUCT_NAME: "InnerTube Music"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "InnerTube Music"
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.eli.innertubemusic
+        INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "1.0"
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "4"
   InnerTubeMusicIntents:
     type: app-extension
     platform: iOS
@@ -150,6 +210,7 @@ targets:
     settings:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
+        DEVELOPMENT_TEAM: KPAFTUKTFY
         CODE_SIGN_ENTITLEMENTS: InnerTubeMusicLyricsWidget/InnerTubeMusicLyricsWidget.entitlements
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: InnerTubeMusicLyricsWidget/Info.plist
@@ -169,6 +230,22 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic.tests
         PRODUCT_MODULE_NAME: InnerTubeMusicTests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/InnerTube Music.app/InnerTube Music"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+  InnerTubeMusicWatchTests:
+    type: bundle.unit-test
+    platform: watchOS
+    sources:
+      - path: InnerTubeMusicWatchTests
+    dependencies:
+      - target: InnerTubeMusicWatch
+    settings:
+      base:
+        DEVELOPMENT_TEAM: KPAFTUKTFY
+        CODE_SIGN_STYLE: Automatic
+        PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic.watchkitapp.tests
+        PRODUCT_MODULE_NAME: InnerTubeMusicWatchTests
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/InnerTube Music.app/InnerTube Music"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -199,5 +276,17 @@ schemes:
         InnerTubeMusicMac: all
     run:
       config: Debug
+    archive:
+      config: Release
+  InnerTubeMusicWatch:
+    build:
+      targets:
+        InnerTubeMusicWatch: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - InnerTubeMusicWatchTests
     archive:
       config: Release

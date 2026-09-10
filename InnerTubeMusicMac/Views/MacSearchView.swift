@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MacSearchView: View {
     @EnvironmentObject private var youtube: YouTubeService
+    @EnvironmentObject private var searchHistory: MacSearchHistoryStore
     @State private var query = ""
     @State private var results = MusicSearchResults.empty
     @State private var submittedQuery = ""
@@ -9,7 +10,7 @@ struct MacSearchView: View {
     @State private var errorMessage: String?
     @State private var requestID = UUID()
     @State private var searchTask: Task<Void, Never>?
-    @State private var selectedCategory: SearchResultCategory = .all
+    @State private var selectedCategory: SearchResultCategory = .songs
     @State private var suggestedQueries: [String] = []
     @State private var suggestionRequestID = UUID()
     @State private var suggestionTask: Task<Void, Never>?
@@ -43,28 +44,13 @@ struct MacSearchView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.innerTubeBackground)
-        .navigationTitle("Discover")
         .searchable(text: $query, prompt: "Songs, artists, and playlists")
         .searchSuggestions {
-            ForEach(suggestedQueries, id: \.self) { suggestion in
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Text(suggestion)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Image(systemName: "arrow.up.left")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: 34)
-                .contentShape(Rectangle())
-                .searchCompletion(suggestion)
-                .accessibilityLabel("Search for \(suggestion)")
-                .accessibilityHint("Runs this search")
+            ForEach(matchingHistoryQueries, id: \.self) { term in
+                searchSuggestionRow(term, systemImage: "clock")
+            }
+            ForEach(remainingSuggestedQueries, id: \.self) { suggestion in
+                searchSuggestionRow(suggestion, systemImage: "magnifyingglass")
             }
         }
         .onSubmit(of: .search, search)
@@ -266,7 +252,6 @@ struct MacSearchView: View {
 
     private var emptyCategoryTitle: String {
         switch selectedCategory {
-        case .all: "No Results"
         case .songs: "No Songs"
         case .artists: "No Artists"
         case .playlists: "No Playlists"
@@ -275,7 +260,6 @@ struct MacSearchView: View {
 
     private var emptyCategoryIcon: String {
         switch selectedCategory {
-        case .all: "magnifyingglass"
         case .songs: "music.note"
         case .artists: "person.2"
         case .playlists: "music.note.list"
@@ -288,7 +272,11 @@ struct MacSearchView: View {
     }
 
     private func search() {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        performSearch(query)
+    }
+
+    private func performSearch(_ rawQuery: String) {
+        let term = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else {
             clearSearch()
             return
@@ -299,6 +287,7 @@ struct MacSearchView: View {
         let currentRequestID = UUID()
         requestID = currentRequestID
         submittedQuery = term
+        searchHistory.record(term)
         isSearching = true
         errorMessage = nil
         results = .empty
@@ -336,13 +325,61 @@ struct MacSearchView: View {
     }
 
     private func handleQueryChange(_ newValue: String) {
-        let selectedSuggestion = suggestedQueries.contains(newValue)
         invalidateResultsIfNeeded(for: newValue)
-        if selectedSuggestion {
-            search()
-        } else {
-            requestSuggestions(for: newValue)
+        requestSuggestions(for: newValue)
+    }
+
+    private func selectSuggestion(_ suggestion: String) {
+        let term = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+
+        query = term
+        performSearch(term)
+    }
+
+    private var matchingHistoryQueries: [String] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard term.isEmpty || term != submittedQuery else { return [] }
+        return searchHistory.matchingEntries(for: term)
+    }
+
+    private var remainingSuggestedQueries: [String] {
+        let historyMatches = matchingHistoryQueries
+        return suggestedQueries.filter { suggestion in
+            !historyMatches.contains { historyTerm in
+                historyTerm.compare(
+                    suggestion,
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    locale: Locale.current
+                ) == .orderedSame
+            }
         }
+    }
+
+    private func searchSuggestionRow(_ term: String, systemImage: String) -> some View {
+        Button {
+            selectSuggestion(term)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(term)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "arrow.up.left")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search for \(term)")
+        .accessibilityHint("Runs this search")
     }
 
     private func requestSuggestions(for value: String) {
@@ -440,8 +477,7 @@ private struct MacPlaylistSearchRow: View {
         HStack(spacing: 14) {
             ArtworkView(
                 url: playlist.largeArtwork,
-                cornerRadius: 10,
-                contentMode: .fill
+                cornerRadius: 10
             )
                 .frame(width: 62, height: 62, alignment: .center)
                 .clipped()

@@ -10,7 +10,8 @@ final class ArtistModelsTests: XCTestCase {
             delivery: .progressive,
             client: "IOS",
             userAgent: "Tests",
-            duration: 180
+            duration: 180,
+            loudnessDb: nil
         )
 
         XCTAssertEqual(stream.audioQualityLabel, "130 kbps")
@@ -24,10 +25,94 @@ final class ArtistModelsTests: XCTestCase {
             delivery: .hls,
             client: "IOS",
             userAgent: "Tests",
-            duration: 180
+            duration: 180,
+            loudnessDb: nil
         )
 
         XCTAssertNil(stream.audioQualityLabel)
+    }
+
+    func testAudioStreamDecodesOptionalLoudnessMetadata() throws {
+        let withLoudness = Data(#"""
+        {
+          "url": "https://example.com/audio.m4a",
+          "mimeType": "audio/mp4",
+          "bitrate": 128000,
+          "delivery": "progressive",
+          "client": "IOS",
+          "userAgent": "Tests",
+          "duration": 180,
+          "loudnessDb": 5.75
+        }
+        """#.utf8)
+        let withoutLoudness = Data(#"""
+        {
+          "url": "https://example.com/audio.m3u8",
+          "mimeType": "application/vnd.apple.mpegurl",
+          "bitrate": 0,
+          "delivery": "hls",
+          "client": "IOS",
+          "userAgent": "Tests",
+          "duration": 180
+        }
+        """#.utf8)
+
+        let decodedWithLoudness = try JSONDecoder().decode(
+            AudioStream.self,
+            from: withLoudness
+        )
+        let decodedWithoutLoudness = try JSONDecoder().decode(
+            AudioStream.self,
+            from: withoutLoudness
+        )
+
+        XCTAssertEqual(decodedWithLoudness.loudnessDb, 5.75)
+        XCTAssertNil(decodedWithoutLoudness.loudnessDb)
+    }
+
+    func testStreamDiagnosticsDecodePerPlayerTimingAndCandidates() throws {
+        let data = Data(#"""
+        {
+          "generation": 4,
+          "clientPreparationMilliseconds": 40,
+          "firstCandidateReadyMilliseconds": 720,
+          "allPlayerRequestsSettledMilliseconds": 900,
+          "completedMilliseconds": 940,
+          "po": [],
+          "players": [{
+            "requestIndex": 0,
+            "client": "YTMUSIC",
+            "status": "succeeded",
+            "startOffsetMilliseconds": 100,
+            "poTokenMilliseconds": 120,
+            "infoStartOffsetMilliseconds": 220,
+            "infoDurationMilliseconds": 500,
+            "completionOffsetMilliseconds": 720,
+            "durationMilliseconds": 825
+          }],
+          "attempts": [{
+            "client": "YTMUSIC",
+            "delivery": "hls",
+            "status": "candidate",
+            "candidateIndex": 0,
+            "tokenBinding": "VIDEO",
+            "readyOffsetMilliseconds": 725
+          }]
+        }
+        """#.utf8)
+
+        let diagnostics = try JSONDecoder().decode(StreamDiagnostics.self, from: data)
+
+        XCTAssertEqual(diagnostics.players?.first?.client, "YTMUSIC")
+        XCTAssertEqual(diagnostics.players?.first?.durationMilliseconds, 825)
+        XCTAssertEqual(diagnostics.players?.first?.poTokenMilliseconds, 120)
+        XCTAssertEqual(diagnostics.players?.first?.completionOffsetMilliseconds, 720)
+        XCTAssertEqual(diagnostics.attempts.first?.candidateIndex, 0)
+        XCTAssertEqual(diagnostics.attempts.first?.readyOffsetMilliseconds, 725)
+        XCTAssertEqual(diagnostics.completedMilliseconds, 940)
+        XCTAssertTrue(diagnostics.logMessages.contains {
+            $0.contains("player=YTMUSIC") && $0.contains("durationMs=825.0")
+        })
     }
 
     func testMixedSearchResponseDecodesArtistAudienceAndTracks() throws {
@@ -130,6 +215,7 @@ final class ArtistModelsTests: XCTestCase {
 
         XCTAssertEqual(detail.largeArtwork?.absoluteString, "https://example.com/w2880-h1200/banner.jpg")
         XCTAssertEqual(detail.subtitle, "12M monthly audience")
+        XCTAssertEqual(detail.allSongs, detail.popularSongs)
         XCTAssertEqual(detail.releaseGroups.map(\.title), ["Albums"])
         XCTAssertEqual(detail.releaseGroups[0].releases[0].year, "2024")
     }
@@ -152,6 +238,7 @@ final class ArtistModelsTests: XCTestCase {
 
         XCTAssertNil(detail.artwork)
         XCTAssertTrue(detail.popularSongs.isEmpty)
+        XCTAssertTrue(detail.allSongs.isEmpty)
         XCTAssertTrue(detail.releaseGroups.isEmpty)
         XCTAssertTrue(detail.relatedArtists.isEmpty)
     }

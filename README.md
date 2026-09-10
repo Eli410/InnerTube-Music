@@ -9,25 +9,38 @@ A native SwiftUI music player that searches YouTube Music and resolves audio str
 ## What is included
 
 - YouTube Music song and artist search
-- Artist pages with cover art, audience details, popular songs, albums, singles, biographies, and related artists
-- Personalized Home with durable listen counts, a recency-weighted rotation, recent songs, and artist mixes
+- Artist pages with cover art, audience details, popular and full song catalogs, albums, singles, biographies, and related artists
+- Personalized Home with durable listen counts, a consumption-based rotation that makes room after each play, recent songs, and artist mixes
 - Multi-seed familiar-artist recommendations built from favorites and intentional listening, with new artists kept in a separate discovery row
-- Reduced taste weight for passive Home and Automix continuation so generated playlists do not train themselves
+- Passive Home, Rotation, and Automix continuation stays in listening history without teaching the taste profile
 - Stateful Automix continuation from the original user-chosen song, with recent-history deduplication, artist/album spacing, alternate-version suppression, live native-radio ordering, and a cutoff for deep recommendation drift
 - Private on-device play-habit learning from intentional picks, qualified plays, completions, skips, queue removals, and playback failures; the bounded store keeps identity keys and outcome metadata rather than titles or artwork
 - Native `AVPlayer` audio playback
+- Bass, Mid, and Treble sound controls with live preview and saved profiles for each audio output on iOS and Mac
 - A standalone native macOS player with its own stream resolution and playback engine
+- iPhone/iPad-to-Mac playback Handoff with an in-app Take Over action that moves the complete queue at the current position and stops playback on the source device
 - Queue navigation, seeking, mini player, and full now-playing screen
 - Synced lyrics in the full player, with word timing when available and line timing otherwise
 - Opt-in Discord activity with song, artists, cover art, playback time, and the active synced lyric
 - Background audio and lock-screen/Control Center controls
 - CarPlay playback with a dedicated queue tab, Siri media search on iOS 17+, and typed search on iOS 27+
+- A dependent Apple Watch companion with Now Playing controls, personalized Home mixes, iPhone-routed search, and Siri media playback
 - A lyrics-first Apple TV companion for Now Playing, transport controls, and queue management
 - Local favorites stored with `UserDefaults`
 - On-device JavaScript bridge using a hidden `WKWebView`
 - Native `URLSession` transport for YouTube.js requests
 
 ## Open and run
+
+### Equalizer
+
+Open **Settings → Equalizer**, enable it, and adjust **Bass**, **Mid**, and **Treble** while listening. Zero is neutral; **Reset** returns all three controls to neutral. **Save** keeps the profile for that output; **Cancel** or dismissing the editor restores the saved sound. Profiles are local to each app installation and do not transfer through Handoff. Older ten-band profiles are converted to these three tone controls, with the original settings backed up before the new format is saved.
+
+If the output changes while editing, the draft stays attached to the original output and its preview pauses. The new output uses its own saved profile. Reconnecting the original output resumes preview; Save still targets the original output. Device identity comes from the operating system: grouped outputs share a profile, and accessories that expose the same port identity cannot be distinguished.
+
+EQ processes progressive audio. Enabling it during an HLS song attempts a compatible stream at the current position, which can briefly rebuffer. If none is available, the song continues with EQ bypassed and the editor explains that preview is unavailable. Native audio taps apply the EQ before the existing output routing; master volume and volume normalization remain separate.
+
+### Build
 
 Requirements: Xcode 26+, Node.js 18+, npm, and XcodeGen.
 
@@ -64,7 +77,15 @@ The same application ID is stored as `DiscordApplicationID` in `InnerTubeMusic/I
 
 Select the `InnerTubeMusicMac` scheme to run the standalone macOS 14+ app. It shares the iOS models, YouTube and lyrics services, queue/playback engine, Automix logic, and local stores, while using a Mac-specific sidebar, content layouts, persistent transport bar, Now Playing screen, and Queue/Lyrics inspector.
 
-The two apps currently keep separate local favorites, history, settings, and playback sessions. Handoff and live playback takeover are the next cross-device layer rather than part of this initial Mac target. See [MACOS.md](MACOS.md) for the exact shared-code boundary and current limitations.
+The two apps keep separate local favorites, history, settings, and recommendation caches, but share live playback ownership through the user's private iCloud database. When another device owns playback, the app offers **Take Over**. The source pauses and uploads the complete queue, current occurrence, position, and play/pause intent; the destination restores that state, atomically claims ownership, and then resumes if the source had been playing. The source stays stopped after the claim commits. Native Apple Handoff surfaces can launch the same transfer flow when both devices are nearby.
+
+Playback Handoff requires both builds to use the same signing team and `iCloud.com.eli.innertubemusic` CloudKit container, with iCloud and push-notification capabilities present in their provisioning profiles. Both devices must be signed in to the same iCloud account and online. Native Handoff additionally needs Handoff enabled in system settings. On iOS, a bounded silent-notification window lets a background source publish the prepared transfer; foreground refresh and polling remain fallbacks because silent notifications are wake-up hints rather than a delivery guarantee. Create the container in the Apple Developer portal before the first signed device run, then deploy the CloudKit development schema to production before distributing the app. See [MACOS.md](MACOS.md) for the shared-code boundary and a physical-device test checklist.
+
+### Apple Watch companion
+
+The `InnerTubeMusicWatch` target is a required iPhone companion for watchOS 10 and later. It shows Now Playing, transport controls, and the same personalized Home ordering used by CarPlay. Search text or Watch dictation is sent to the paired iPhone, which performs the lookup and starts playback; the Watch target contains no YouTube, web, artwork-download, or media-player client.
+
+Install the iOS app and its embedded Watch app on a paired device. The controls and in-app search require the iPhone to be reachable. For hands-free search, say a native media request such as **“Play Nightcall on InnerTube Music.”** Siri on Apple Watch routes that request to the existing iPhone media-intent handler, so resolution and playback remain on the phone. Watch Connectivity and Siri background delivery must be verified on a physical pair; the simulators only validate the interface, protocol, and embedding.
 
 ### Apple TV companion
 
@@ -76,9 +97,9 @@ The TV app opens directly to Now Playing. It intentionally has no Home or Search
 
 ### CarPlay setup
 
-Apple must approve the [CarPlay Audio App entitlement](https://developer.apple.com/documentation/carplay/requesting-carplay-entitlements) for the app's bundle identifier before CarPlay works in a signed device build. After approval, enable CarPlay Audio App and Siri for the App ID, regenerate the provisioning profiles, and select them for both the app and `InnerTubeMusicIntents` targets.
+Apple must approve the [CarPlay Audio App entitlement](https://developer.apple.com/documentation/carplay/requesting-carplay-entitlements) for the app's bundle identifier before CarPlay works in a signed device build. After approval, enable CarPlay Audio App and Siri for the App ID, regenerate the provisioning profile, and select it for the app target.
 
-The CarPlay interface has Search and Queue tabs and uses explicit buttons instead of swipe gestures. On iOS 27 and later, Search includes the typed `CPSearchTemplate`; on iOS 17–26, Apple's audio-app template rules require search and playback requests to use the Siri media assistant. The separate Intents extension handles those `INPlayMediaIntent` requests in the app.
+The CarPlay interface has Search and Queue tabs and uses explicit buttons instead of swipe gestures. On iOS 27 and later, Search includes the typed `CPSearchTemplate`; on iOS 17–26, Apple's audio-app template rules require search and playback requests to use the Siri media assistant. The app resolves and handles those `INPlayMediaIntent` requests directly so Siri receives the matched song title and artist before playback starts.
 
 To try the interface in Simulator, run the app and add a CarPlay display from **I/O > External Displays > CarPlay**. Siri media requests and real playback behavior should also be verified on a provisioned device.
 
@@ -103,6 +124,15 @@ Playback requires live access to YouTube and does not create an offline media ca
 The Apple TV companion depends on the iPhone app's process. Active background audio keeps the connection service available, but iOS may suspend the app after playback has been paused in the background for a while. If that happens—or if the iPhone app was force-quit—reopen it before reconnecting from Apple TV.
 
 ## Verification
+
+Run the standalone DSP checks and, on macOS, the offline native audio-tap integration test (neither plays audio):
+
+```sh
+sh scripts/test-equalizer-dsp.sh
+sh scripts/test-equalizer-audio-tap.sh
+```
+
+The native XCTest suite includes output-profile persistence, transactional preview, route changes, and compatible-stream ordering. Physical Bluetooth, USB/wired, and AirPlay outputs should also be checked for audible adjustment, reconnection, background playback, and track transitions.
 
 Run the deterministic bridge unit checks used by GitHub Actions:
 
