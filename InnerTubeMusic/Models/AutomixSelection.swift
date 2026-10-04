@@ -78,17 +78,22 @@ struct AutomixConstraintPolicy: Equatable {
 
 struct AutomixSelectionConfiguration: Equatable {
     var minimumQuality: Double
+    /// Diversity may reorder nearby matches, but cannot pull a weak tail item
+    /// ahead of a substantially better song just to satisfy artist spacing.
+    var minimumDiversityQualityRatio: Double
     var recentHistoryLimit: Int
     var agreementTarget: Int
     var policies: [AutomixRelaxationTier: AutomixConstraintPolicy]
 
     init(
-        minimumQuality: Double = 0.28,
+        minimumQuality: Double = 0.09,
+        minimumDiversityQualityRatio: Double = 0.4,
         recentHistoryLimit: Int = 20,
         agreementTarget: Int = 3,
         policies: [AutomixRelaxationTier: AutomixConstraintPolicy] = Self.defaultPolicies
     ) {
         self.minimumQuality = min(max(minimumQuality, 0), 1)
+        self.minimumDiversityQualityRatio = min(max(minimumDiversityQualityRatio, 0), 1)
         self.recentHistoryLimit = max(recentHistoryLimit, 10)
         self.agreementTarget = max(agreementTarget, 1)
         self.policies = policies
@@ -192,6 +197,31 @@ enum AutomixCanonicalIdentity {
         }
         // Missing metadata must not make unrelated tracks look like one artist.
         return "track:\(track.id)"
+    }
+
+    static func sharesPrimaryArtist(_ left: Track, _ right: Track) -> Bool {
+        func primaryID(_ track: Track) -> String? {
+            // Legacy artistIDs omits missing IDs, so its first entry can be a
+            // collaborator. Paired credits, when present, are authoritative.
+            let id: String?
+            if let credit = track.artistCredits?.first {
+                id = credit.id
+            } else {
+                id = track.artistIDs?.first
+            }
+            guard let id = id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty else { return nil }
+            return id
+        }
+        if let leftID = primaryID(left), let rightID = primaryID(right) {
+            return leftID == rightID
+        }
+        // Search and radio rows can describe the same artist with different
+        // amounts of metadata. Fall back to names only when an ID is missing;
+        // two distinct artists with the same display name remain distinct.
+        let leftName = artistKey(id: nil, name: left.artistCredits?.first?.name ?? left.artist)
+        let rightName = artistKey(id: nil, name: right.artistCredits?.first?.name ?? right.artist)
+        return leftName != nil && leftName == rightName
     }
 
     static func artistKeys(for track: Track) -> Set<String> {
@@ -361,17 +391,27 @@ struct AutomixSelectionSession {
         var workingHistory = historyTracks
 
         while selected.count < limit {
+            let remaining = eligible.filter { group in
+                !selectedTrackIDs.contains(group.track.id) &&
+                    !selectedSongKeys.contains(AutomixCanonicalIdentity.songKey(for: group.track)) &&
+                    configuration.policies.values.contains { policy in
+                        satisfies(policy, track: group.track, history: workingHistory)
+                    }
+            }
+            // An artist already at every policy's cap cannot be selected and
+            // must not keep playable candidates below the relative floor.
+            let bestQuality = remaining.map { candidateQuality($0.anchoredProvenance) }.max() ?? 0
+            let diversityQualityFloor = bestQuality * configuration.minimumDiversityQualityRatio
             var choice: RankedGroup?
             for tier in AutomixRelaxationTier.allCases {
                 guard let policy = configuration.policies[tier] else { continue }
-                let ranked = eligible.compactMap { group -> RankedGroup? in
+                let ranked = remaining.compactMap { group -> RankedGroup? in
                     let songKey = AutomixCanonicalIdentity.songKey(for: group.track)
-                    guard !selectedTrackIDs.contains(group.track.id),
-                          !selectedSongKeys.contains(songKey),
+                    let quality = candidateQuality(group.anchoredProvenance)
+                    guard quality >= diversityQualityFloor,
                           satisfies(policy, track: group.track, history: workingHistory) else {
                         return nil
                     }
-                    let quality = candidateQuality(group.anchoredProvenance)
                     return RankedGroup(
                         group: group,
                         quality: quality,
@@ -548,17 +588,16 @@ struct AutomixSelectionSession {
         track: Track,
         history: [Track]
     ) -> Bool {
-        let artistKey = AutomixCanonicalIdentity.primaryArtistKey(for: track)
         if policy.artistSeparation > 0,
            history.suffix(policy.artistSeparation).contains(where: {
-               AutomixCanonicalIdentity.primaryArtistKey(for: $0) == artistKey
+               AutomixCanonicalIdentity.sharesPrimaryArtist($0, track)
            }) {
             return false
         }
 
         let precedingWindowCount = max(policy.artistWindow - 1, 0)
         let priorOccurrences = history.suffix(precedingWindowCount).count(where: {
-            AutomixCanonicalIdentity.primaryArtistKey(for: $0) == artistKey
+            AutomixCanonicalIdentity.sharesPrimaryArtist($0, track)
         })
         guard priorOccurrences < policy.maximumArtistOccurrences else { return false }
 

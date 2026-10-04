@@ -60,6 +60,33 @@ struct ArtistSummary: Identifiable, Codable, Hashable {
 
     var artwork: URL? { URL(string: artworkURL) }
     var largeArtwork: URL? { squareArtworkURL(artworkURL) }
+
+    /// Only monthly audience/listeners count toward audience ranking. Subscriber
+    /// counts describe a different metric and must not be compared with them.
+    var monthlyAudience: Double? {
+        let text = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = Self.monthlyAudiencePattern.firstMatch(in: text, range: range),
+              let numberRange = Range(match.range(at: 1), in: text),
+              let unitRange = Range(match.range(at: 2), in: text),
+              let number = Double(text[numberRange].replacingOccurrences(of: ",", with: "")) else {
+            return nil
+        }
+        let multiplier: Double
+        switch text[unitRange].uppercased() {
+        case "K": multiplier = 1_000
+        case "M": multiplier = 1_000_000
+        case "B": multiplier = 1_000_000_000
+        default: multiplier = 1
+        }
+        let count = number * multiplier
+        return count.isFinite ? count : nil
+    }
+
+    private static let monthlyAudiencePattern = try! NSRegularExpression(
+        pattern: #"(?:^|[•·|]\s*)([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*([KMB]?)\s+monthly\s+(?:audience|listeners)\b"#,
+        options: .caseInsensitive
+    )
 }
 
 struct ArtistDetail: Decodable, Equatable {
@@ -121,6 +148,23 @@ struct ArtistRelease: Identifiable, Codable, Hashable {
     let artworkURL: String
     let subtitle: String
     let year: String?
+    let artist: String?
+
+    init(
+        id: String,
+        title: String,
+        artworkURL: String,
+        subtitle: String,
+        year: String?,
+        artist: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artworkURL = artworkURL
+        self.subtitle = subtitle
+        self.year = year
+        self.artist = artist
+    }
 
     var artwork: URL? { URL(string: artworkURL) }
 

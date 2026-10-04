@@ -2,6 +2,8 @@ import { Innertube, Platform } from 'youtubei.js/web';
 import { BG, buildURL, getHeaders } from 'bgutils-js';
 import { resolveTrackArtists } from './artist-resolution.js';
 import { AutomixSessionManager } from './automix-session.js';
+import { songRadio } from './song-radio.js';
+import { CatalogSearchManager } from './catalog-search.js';
 import {
   albumPageMetadata,
   artistPageMetadata,
@@ -73,7 +75,8 @@ function newSessionState(visitorData) {
     poTokenQueue: Promise.resolve(),
     playlistArtistOverrides: new Map(),
     playbackAliases: new Map(),
-    automixSessionManager: undefined
+    automixSessionManager: undefined,
+    catalogSearchManager: undefined
   };
 }
 
@@ -495,6 +498,17 @@ async function preparePlayback() {
   };
 }
 
+async function searchCatalog(payload) {
+  const state = sessionState;
+  const yt = await ensureClient(state);
+  assertCurrentSession(state);
+  state.catalogSearchManager ||= new CatalogSearchManager(yt, {
+    checkState: () => assertCurrentSession(state),
+    timeoutMilliseconds: searchCategoryTimeoutMilliseconds
+  });
+  return state.catalogSearchManager.search(payload);
+}
+
 async function search(query) {
   const state = sessionState;
   const yt = await ensureClient(state);
@@ -822,7 +836,10 @@ async function trackArtists(payload) {
 async function recommendations(videoId) {
   const state = sessionState;
   const yt = await ensureClient(state);
-  const queue = await yt.music.getUpNext(videoId, true);
+  const queue = await songRadio(yt, videoId, {
+    checkState: () => assertCurrentSession(state),
+    rethrowCritical: rethrowIfStale
+  });
   assertCurrentSession(state);
   return recommendationTracks(queue?.contents, [videoId]).slice(0, 30);
 }
@@ -844,7 +861,10 @@ async function playlistRecommendations(videoIds) {
       nextIndex += 1;
       const seedID = uniqueVideoIds[index];
       try {
-        const queue = await yt.music.getUpNext(seedID, true);
+        const queue = await songRadio(yt, seedID, {
+          checkState: () => assertCurrentSession(state),
+          rethrowCritical: rethrowIfStale
+        });
         assertCurrentSession(state);
         results[index] = {
           seedID,
@@ -1461,6 +1481,7 @@ window.__innerTubeMusicInvoke = async (id, method, payload) => {
   pendingCalls.set(id, call);
   try {
     const value = method === 'searchSuggestions' ? await searchSuggestions(payload.query) :
+      method === 'searchCatalog' ? await searchCatalog(payload) :
       method === 'search' ? await search(payload.query) :
       method === 'artistPreview' ? await artistPreview(
         payload.artistId,

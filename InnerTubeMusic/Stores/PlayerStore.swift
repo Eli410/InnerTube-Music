@@ -300,6 +300,8 @@ private struct IncomingPlaybackBackup {
 }
 
 private struct ActivePlaybackDiagnostics {
+    let source: PlaybackSource
+    let audioQuality: AudioQualityPreference
     let delivery: AudioStream.Delivery
     let mimeType: String
     let bitrate: Int
@@ -387,7 +389,6 @@ final class PlayerStore: ObservableObject {
     private static let maximumPrefetchedAutomixTrackCount = 5
     private static let maximumPrefetchedArtworkCount = 4
     private static let queuePreloadDuration: TimeInterval = 10
-    private static let queuePreloadNetworkChunkByteCount: Int64 = 512 * 1_024
     private static let automaticPlaybackRetryDelays: [UInt64] = [
         1_000_000_000,
         2_000_000_000,
@@ -520,6 +521,9 @@ final class PlayerStore: ObservableObject {
     private var prefetchTracks: [Track] = []
     private var prefetchAttemptedTrackIDs: Set<String> = []
     private var cachedPlaybackSources: [String: CachedPlaybackSource] = [:]
+    private let mediaCache = PlaybackMediaCache.shared
+    private let hlsCache = PlaybackHLSCache.shared
+    private var mediaDownloads: [String: PlaybackMediaDownload] = [:]
     private var inFlightPlaybackSources: [String: InFlightPlaybackSource] = [:]
     private var queuePreloadProfiles: [String: QueuePreloadProfile] = [:]
     private var playbackCacheGeneration = 0
@@ -1149,6 +1153,7 @@ final class PlayerStore: ObservableObject {
         cancelAudioSessionActivationRetry(resetAttemptCount: true)
 #endif
         let isAutomaticRetry = automaticRetryPosition != nil
+        if !isAutomaticRetry { mediaCache.allowSaving(for: track.id) }
         let cachedPlayback = cachedPlaybackIfUsable(for: track.id)
         beginPlaybackLoadTrace(
             for: track,
@@ -1516,7 +1521,7 @@ final class PlayerStore: ObservableObject {
         let cachedMediaFile: PlaybackCachedMediaFile?
         let asset: AVURLAsset
         if let file = preparedPlayback.cachedMediaFile,
-           Self.shouldUseLocalCachedMediaFile(
+           (source.delivery == .hls && FileManager.default.fileExists(atPath: file.url.path)) || Self.shouldUseLocalCachedMediaFile(
                delivery: source.delivery,
                cachedFileByteCount: file.byteCount,
                contentLength: source.contentLength,
@@ -1524,7 +1529,7 @@ final class PlayerStore: ObservableObject {
            ) {
             resourceLoader = nil
             cachedMediaFile = file
-            asset = AVURLAsset(
+            asset = source.delivery == .hls ? AVURLAsset(url: file.url) : AVURLAsset(
                 url: file.url,
                 options: [
                     AVURLAssetOverrideMIMETypeKey: source.mimeType,
@@ -1537,6 +1542,10 @@ final class PlayerStore: ObservableObject {
                 headers: source.headers,
                 contentLength: source.contentLength,
                 cachedPrefix: preparedPlayback.cachedPrefix,
+                mediaDownload: !settings.songCachingEnabled || Self.hasCompleteCachedMedia(
+                    cachedByteCount: preparedPlayback.cachedPrefix?.count ?? 0,
+                    contentLength: source.contentLength
+                ) ? nil : mediaDownload(for: track, source: source),
                 onFirstBytes: onFirstBytes,
                 onLoadingRequestEvent: onLoadingRequestEvent,
                 reportsFailures: reportsResourceLoaderFailures
@@ -1547,12 +1556,9 @@ final class PlayerStore: ObservableObject {
         } else {
             resourceLoader = nil
             cachedMediaFile = nil
-            asset = AVURLAsset(
-                url: source.url,
-                options: [
-                    AVURLAssetOverrideMIMETypeKey: source.mimeType,
-                    "AVURLAssetHTTPHeaderFieldsKey": source.headers
-                ]
+            asset = hlsCache.asset(
+                url: source.url, headers: source.headers, title: track.title,
+                metadata: mediaMetadata(for: track, source: source)
             )
         }
         let item: AVPlayerItem
@@ -1589,6 +1595,8 @@ final class PlayerStore: ObservableObject {
             resourceLoader: resourceLoader,
             cachedMediaFile: cachedMediaFile,
             diagnostics: ActivePlaybackDiagnostics(
+                source: source,
+                audioQuality: settings.audioQuality,
                 delivery: source.delivery,
                 mimeType: source.mimeType,
                 bitrate: source.bitrate,
@@ -1746,7 +1754,7 @@ final class PlayerStore: ObservableObject {
                       cachedByteCount: preparedPlayback.cachedPrefix?.count ?? 0,
                       contentLength: preparedPlayback.source.contentLength
                   ),
-                  allowsSourceOnlyProgressive: allowsSourceOnlyProgressive
+                  allowsSourceOnlyProgressive: allowsSourceOnlyProgressive || !settings.songCachingEnabled
               ),
               preparedPlayback.source.delivery == currentDelivery,
               player.items().count == 1 else { return }
@@ -1811,6 +1819,9 @@ final class PlayerStore: ObservableObject {
                         }
                     case .failed:
                         let error = item.error
+                        if successor.bundle.cachedMediaFile != nil {
+                            self.mediaCache.remove(trackID: trackID, quality: self.settings.audioQuality.rawValue)
+                        }
                         self.cachedPlaybackSources.removeValue(forKey: trackID)
                         self.discardPreparedSuccessor()
                         if self.prefetchTrackID == trackID {
@@ -3356,7 +3367,6 @@ final class PlayerStore: ObservableObject {
             historyTracks: selectionHistoryTracks,
             seenTrackIDs: seenTrackIDs,
             configuration: AutomixSelectionConfiguration(
-                minimumQuality: 0.09,
                 agreementTarget: 1
             )
         )
@@ -4102,7 +4112,43 @@ final class PlayerStore: ObservableObject {
         for videoID: String,
         requiredDelivery: AudioStream.Delivery? = nil
     ) -> PreparedPlayback? {
+        guard mediaCache.isSavingAllowed(for: videoID) else { return nil }
         let delivery = requiredDelivery ?? (equalizer.effectiveProfile?.isEnabled == true ? .progressive : nil)
+        if let cached = cachedPlaybackSources[videoID], isUsable(cached),
+           let file = cached.cachedMediaFile,
+           FileManager.default.fileExists(atPath: file.url.path),
+           delivery == nil || cached.source.delivery == delivery {
+            return PreparedPlayback(source: cached.source, cachedPrefix: cached.cachedPrefix, cachedMediaFile: file)
+        }
+        if let resource = mediaCache.resource(trackID: videoID, quality: settings.audioQuality.rawValue),
+           delivery == nil || resource.metadata.delivery == delivery?.rawValue {
+            let data = resource.metadata.delivery == "progressive" ? try? resource.data() : nil
+            let metadata = resource.metadata
+            let source = PlaybackSource(
+                url: resource.file.url,
+                mimeType: metadata.mimeType,
+                audioQualityLabel: metadata.audioQualityLabel,
+                loudnessDb: metadata.loudnessDb,
+                bitrate: metadata.bitrate,
+                client: "Disk cache",
+                candidateIndex: 0,
+                streamGeneration: nil,
+                playerFetches: [], poEvents: [], streamCandidates: [],
+                resolutionContext: "persistent song cache",
+                diagnosticsCapturedUptime: ProcessInfo.processInfo.systemUptime,
+                clientPreparationMilliseconds: nil,
+                firstCandidateReadyMilliseconds: nil,
+                allPlayerRequestsSettledMilliseconds: nil,
+                bridgeCompletedMilliseconds: nil,
+                selectedPlayerCompletedMilliseconds: nil,
+                selectedCandidateReadyMilliseconds: nil,
+                headers: [:], delivery: metadata.delivery == "hls" ? .hls : .progressive,
+                contentLength: metadata.contentLength, duration: metadata.duration
+            )
+            cachedPlaybackSources[videoID] = CachedPlaybackSource(
+                source: source, cachedAt: Date(), cachedPrefix: data, cachedMediaFile: resource.file
+            )
+        }
         guard let cached = cachedPlaybackSources[videoID], isUsable(cached),
               delivery == nil || cached.source.delivery == delivery else {
             return nil
@@ -4112,6 +4158,83 @@ final class PlayerStore: ObservableObject {
             cachedPrefix: cached.cachedPrefix,
             cachedMediaFile: cached.cachedMediaFile
         )
+    }
+
+    private func mediaDownload(
+        for track: Track, source: PlaybackSource, audioQuality: AudioQualityPreference? = nil
+    ) -> PlaybackMediaDownload {
+        let quality = audioQuality ?? settings.audioQuality
+        let key = PlaybackMediaCache.key(trackID: track.id, quality: quality.rawValue)
+        if let download = mediaDownloads[key], download.sourceURL == source.url { return download }
+        let download = PlaybackMediaDownload(
+            sourceURL: source.url,
+            headers: source.headers,
+            metadata: mediaMetadata(for: track, source: source, audioQuality: quality),
+            cache: mediaCache,
+            cachedResource: mediaCache.resource(trackID: track.id, quality: quality.rawValue)
+        )
+        // With saving off, callers may still request a short startup prefix.
+        // Do not retain that buffer or start downloading the rest of the song.
+        guard settings.songCachingEnabled else { return download }
+        mediaDownloads[key] = download
+        // This task belongs to the song, not the current queue or player item.
+        // Continue saving it even if the listener skips or preload is promoted.
+        let generation = playbackCacheGeneration
+        Task(priority: .utility) { [weak self] in
+            do {
+                let resource = try await download.complete()
+                guard let self else { return }
+                if self.mediaDownloads[key] === download { self.mediaDownloads[key] = nil }
+                guard self.playbackCacheGeneration == generation,
+                      self.settings.audioQuality == quality,
+                      Self.retainsPrefetchedSource(
+                          trackID: track.id, currentTrackID: self.currentTrack?.id,
+                          upcomingTrackIDs: Set(self.prefetchTracks.map(\.id))
+                      ) else { return }
+                self.cachedPlaybackSources[track.id] = CachedPlaybackSource(
+                    source: source, cachedAt: Date(), cachedPrefix: try resource.data(),
+                    cachedMediaFile: resource.file
+                )
+                self.reconcilePreparedSuccessor()
+            } catch {
+                if let self, self.mediaDownloads[key] === download { self.mediaDownloads[key] = nil }
+                if !(error is CancellationError) {
+                    AppErrorReporter.record(error, source: "Playback Cache", message: "Unable to finish saving song audio.")
+                }
+            }
+        }
+        return download
+    }
+
+    private func mediaMetadata(
+        for track: Track, source: PlaybackSource, audioQuality: AudioQualityPreference? = nil
+    ) -> PlaybackMediaCache.Metadata {
+        PlaybackMediaCache.Metadata(
+            trackID: track.id, quality: (audioQuality ?? settings.audioQuality).rawValue, mimeType: source.mimeType,
+            audioQualityLabel: source.audioQualityLabel, loudnessDb: source.loudnessDb,
+            bitrate: source.bitrate, contentLength: source.contentLength, duration: source.duration,
+            delivery: source.delivery.rawValue, title: track.title, artist: track.artist
+        )
+    }
+
+    /// Cache management leaves the active player and its file lease intact.
+    /// Older preloads lose permission to publish, including during a clear-all.
+    func removeCachedSongs(trackIDs: Set<String>? = nil) async throws {
+        let affectedIDs = trackIDs ?? Set(queue.tracks.map(\.id))
+            .union(cachedPlaybackSources.keys)
+            .union(mediaDownloads.values.map(\.trackID))
+        mediaCache.suppressSaving(for: affectedIDs)
+        hlsCache.cancelDownloads(trackIDs: trackIDs)
+        mediaDownloads = mediaDownloads.filter { !affectedIDs.contains($0.value.trackID) }
+        invalidatePrefetchedPlaybackForQualityChange()
+        let cache = mediaCache
+        try await Task.detached(priority: .utility) {
+            try cache.removeSongs(trackIDs: trackIDs)
+        }.value
+    }
+
+    var knownCachedSongTracks: [Track] {
+        queue.tracks + listeningHistory.records.map(\.track)
     }
 
     private func resolvePlayback(
@@ -4234,9 +4357,8 @@ final class PlayerStore: ObservableObject {
             )
         }
         // Keep an unfinished source lookup when the old "next" track becomes
-        // current so foreground playback can adopt it. Its optional prefix
-        // download is canceled because playback must not wait for all ten
-        // seconds of audio to finish warming.
+        // current so foreground playback can adopt it. Cancel only the queue
+        // bookkeeping task; the shared song download continues independently.
         cancelPrefetchIfNeeded(
             keepingPrefixesFor: prefetchedTrackIDs,
             keepingSourcesFor: retainedTrackIDs
@@ -4268,7 +4390,8 @@ final class PlayerStore: ObservableObject {
         guard canRunQueuePrefetch,
               prefetchTask == nil,
               let track = prefetchTracks.first(where: {
-                  !isQueuePlaybackFullyWarmed(for: $0.id) &&
+                  mediaCache.isSavingAllowed(for: $0.id) &&
+                      !isQueuePlaybackFullyWarmed(for: $0.id) &&
                       !prefetchAttemptedTrackIDs.contains($0.id)
               }) else {
             return
@@ -4366,6 +4489,11 @@ final class PlayerStore: ObservableObject {
                 Self.logger.info(
                     "Queue prefix ready for \(track.id, privacy: .public): \(prefix.count, privacy: .public) bytes"
                 )
+
+                guard settings.songCachingEnabled else {
+                    reconcilePreparedSuccessor()
+                    return
+                }
 
                 // AVQueuePlayer may probe a non-current progressive item, but
                 // it does not guarantee or advertise ready/buffered state before
@@ -4520,7 +4648,7 @@ final class PlayerStore: ObservableObject {
     private func playbackSourceResolutionTask(
         for track: Track
     ) -> Task<PlaybackSource, Error> {
-        if let cached = cachedPlaybackSources[track.id], isUsable(cached) {
+        if let cached = cachedPlaybackIfUsable(for: track.id) {
             return Task<PlaybackSource, Error> {
                 cached.source
             }
@@ -4632,6 +4760,14 @@ final class PlayerStore: ObservableObject {
                 profile.delivery = source.delivery.rawValue
                 profile.totalMilliseconds = profile.sourceResolutionMilliseconds
                 queuePreloadProfiles[track.id] = profile
+            }
+            if settings.songCachingEnabled {
+                if source.delivery == .progressive {
+                    _ = mediaDownload(for: track, source: source)
+                } else {
+                    _ = hlsCache.asset(url: source.url, headers: source.headers, title: track.title,
+                                       metadata: mediaMetadata(for: track, source: source))
+                }
             }
             Self.logger.info(
                 "Validated queue source ready for \(track.id, privacy: .public)"
@@ -4765,29 +4901,8 @@ final class PlayerStore: ObservableObject {
     ) async throws -> Data {
         let byteCount = Self.prefixByteCount(for: source)
         guard byteCount > 0 else { throw PlaybackPreparationError.invalidStream }
-
-        let (data, response, _) = try await probeRange(
-            url: source.url,
-            headers: source.headers,
-            start: 0,
-            end: Int64(byteCount - 1)
-        )
-        try Task.checkCancellation()
-        guard response.statusCode == 206,
-              Self.response(response, exactlyCovers: 0...Int64(byteCount - 1)),
-              data.count == byteCount else {
-            throw PlaybackPreparationError.invalidStream
-        }
-        guard prefetchTracks.contains(where: { $0.id == track.id }) else {
-            throw CancellationError()
-        }
-
-        try await prefixCache.store(data, for: track.id, sourceURL: source.url)
-        guard prefetchTracks.contains(where: { $0.id == track.id }) else {
-            await prefixCache.remove(track.id)
-            throw CancellationError()
-        }
-        return data
+        return try await mediaDownload(for: track, source: source)
+            .data(in: 0...Int64(byteCount - 1))
     }
 
     private func prefetchCompleteMedia(
@@ -4795,62 +4910,11 @@ final class PlayerStore: ObservableObject {
         for track: Track,
         source: PlaybackSource
     ) async throws -> PlaybackPrefixCache.Resource {
-        guard let contentLength = Int(exactly: source.contentLength),
-              contentLength > 0,
-              prefix.count <= contentLength else {
-            throw PlaybackPreparationError.invalidStream
+        if let resource = mediaCache.resource(trackID: track.id, quality: settings.audioQuality.rawValue) {
+            return PlaybackPrefixCache.Resource(data: try resource.data(), file: resource.file)
         }
-
-        var media = Data(capacity: contentLength)
-        media.append(prefix)
-        var offset = Int64(prefix.count)
-        while offset < source.contentLength {
-            try Task.checkCancellation()
-            guard prefetchTracks.contains(where: { $0.id == track.id }) else {
-                throw CancellationError()
-            }
-            let end = min(
-                offset + Self.queuePreloadNetworkChunkByteCount - 1,
-                source.contentLength - 1
-            )
-            let (chunk, response, _) = try await probeRange(
-                url: source.url,
-                headers: source.headers,
-                start: offset,
-                end: end
-            )
-            try Task.checkCancellation()
-            guard response.statusCode == 206,
-                  Self.response(response, exactlyCovers: offset...end),
-                  chunk.count == Int(end - offset + 1) else {
-                throw PlaybackPreparationError.invalidStream
-            }
-            media.append(chunk)
-            offset = end + 1
-        }
-        guard media.count == contentLength else {
-            throw PlaybackPreparationError.invalidStream
-        }
-        try await prefixCache.store(
-            media,
-            for: track.id,
-            sourceURL: source.url,
-            fileExtension: "m4a"
-        )
-        guard prefetchTracks.contains(where: { $0.id == track.id }) else {
-            await prefixCache.remove(track.id)
-            throw CancellationError()
-        }
-        guard let storedMedia = await prefixCache.resource(
-            for: track.id,
-            sourceURL: source.url
-        ), storedMedia.data.count == contentLength,
-           storedMedia.file.byteCount == contentLength else {
-            throw PlaybackPreparationError.invalidStream
-        }
-        // Retain both the mapped bytes (for resource-loader fallback) and the
-        // file lease used by the direct local AVURLAsset fast path.
-        return storedMedia
+        let resource = try await mediaDownload(for: track, source: source).complete()
+        return PlaybackPrefixCache.Resource(data: try resource.data(), file: resource.file)
     }
 
     private static func prefixByteCount(for source: PlaybackSource) -> Int {
@@ -4867,6 +4931,8 @@ final class PlayerStore: ObservableObject {
     }
 
     private func isUsable(_ cached: CachedPlaybackSource) -> Bool {
+        if let file = cached.cachedMediaFile,
+           FileManager.default.fileExists(atPath: file.url.path) { return true }
         if cached.source.delivery == .progressive,
            Self.hasCompleteCachedMedia(
                cachedByteCount: cached.cachedPrefix?.count ?? 0,
@@ -4938,7 +5004,9 @@ final class PlayerStore: ObservableObject {
         let orderedCandidates = Self.equalizerOrderedStreams(
             candidates,
             quality: settings.audioQuality,
-            equalizerEnabled: equalizer.effectiveProfile?.isEnabled == true
+            // Progressive audio shares its downloads with the persistent cache.
+            // Preserve quality ordering within that delivery and retain HLS fallback.
+            equalizerEnabled: true
         )
         for stream in orderedCandidates {
             try Task.checkCancellation()
@@ -5656,7 +5724,7 @@ final class PlayerStore: ObservableObject {
             queue: .main
         ) { [weak self] notification in
             Task { @MainActor in
-                self?.recordAudioRouteChange(notification)
+                self?.handleAudioRouteChange(notification)
             }
         }
         notificationObservers.append(routeChangeObserver)
@@ -5675,6 +5743,49 @@ final class PlayerStore: ObservableObject {
     }
 
     private func observeSettings() {
+        settings.$songCachingEnabled
+            .removeDuplicates()
+            .sink { [weak self] isEnabled in
+                guard let self else { return }
+                // Revoke writes immediately, including work already downloading.
+                self.mediaCache.setSavingEnabled(isEnabled)
+                if !isEnabled { self.hlsCache.cancelDownloads() }
+                self.mediaDownloads.removeAll()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // Rebuild only upcoming work; leave active playback and
+                    // source resolution intact when the switch changes.
+                    self.prefetchTask?.cancel()
+                    self.prefetchTask = nil
+                    self.prefetchTaskID = UUID()
+                    self.prefetchTrackID = nil
+                    self.prefetchAttemptedTrackIDs.removeAll()
+                    self.prefetchNearBoundaryRetryKey = nil
+                    self.discardPreparedSuccessor()
+                    self.synchronizeQueuePrefetch()
+                    if self.settings.songCachingEnabled,
+                       self.activeCachedMediaFile == nil,
+                       let track = self.currentTrack,
+                       let diagnostics = self.activePlaybackDiagnostics,
+                       !diagnostics.source.url.isFileURL {
+                        let source = diagnostics.source
+                        if source.delivery == .progressive {
+                            _ = self.mediaDownload(
+                                for: track, source: source, audioQuality: diagnostics.audioQuality
+                            )
+                        } else {
+                            _ = self.hlsCache.asset(
+                                url: source.url, headers: source.headers, title: track.title,
+                                metadata: self.mediaMetadata(
+                                    for: track, source: source, audioQuality: diagnostics.audioQuality
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            .store(in: &playerObservers)
+
         settings.$volumeNormalizationEnabled
             .removeDuplicates()
             .dropFirst()
@@ -6435,6 +6546,17 @@ final class PlayerStore: ObservableObject {
     }
 
     private func handlePlaybackFailure(error: Error? = nil, fallback: String = "Unable to play this audio stream.") {
+        if activeCachedMediaFile != nil, let currentTrack {
+            // A cache entry may have survived a disk or decoder failure. Drop
+            // it before the normal retry path can select the same file again.
+            mediaCache.remove(trackID: currentTrack.id, quality: settings.audioQuality.rawValue)
+            cachedPlaybackSources.removeValue(forKey: currentTrack.id)
+            activeCachedMediaFile = nil
+            if wantsPlayback {
+                startPlayback(currentTrack, automaticRetryPosition: max(progress.elapsed, 0))
+                return
+            }
+        }
         creditPlaybackThroughCurrentTimeIfNeeded()
         let event = player.currentItem?.errorLog()?.events.last
         let loadFailure = error?.localizedDescription
@@ -6621,13 +6743,20 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    private func recordAudioRouteChange(_ notification: Notification) {
+    private func handleAudioRouteChange(_ notification: Notification) {
         let rawReason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?
             .uintValue
         let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
         let previousRoute = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
             as? AVAudioSessionRouteDescription
         let session = AVAudioSession.sharedInstance()
+        // Pause only for a disconnected device. Connecting or selecting a new
+        // output should preserve playback even when the route identity changes.
+        if reason == .oldDeviceUnavailable {
+            // Use the normal pause path to clear playback intent and retries, so
+            // buffering or an interruption ending cannot restart on the phone.
+            setPlaybackActive(false)
+        }
         let details = [
             "Reason: \(Self.routeChangeReasonDescription(reason)); raw=\(rawReason.map(String.init) ?? "<none>")",
             "Previous outputs: \(Self.audioOutputsDescription(previousRoute?.outputs ?? []))",

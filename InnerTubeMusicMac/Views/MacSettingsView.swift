@@ -8,6 +8,8 @@ struct MacSettingsView: View {
     @EnvironmentObject private var equalizer: EqualizerStore
     @State private var showingPlaybackLog = false
     @State private var showingEqualizer = false
+    @State private var showingCachedSongs = false
+    @StateObject private var cachedSongs = CachedSongsStore()
 
     var body: some View {
         ScrollView {
@@ -74,6 +76,27 @@ struct MacSettingsView: View {
                             }
                         }
                         .toggleStyle(.switch)
+                    }
+                }
+
+                MacPanel {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            settingHeading("Storage", systemImage: "internaldrive")
+                            Spacer()
+                            Button("Manage…") { showingCachedSongs = true }
+                        }
+                        Toggle("Cache Songs", isOn: $settings.songCachingEnabled)
+                            .toggleStyle(.switch)
+                        Text("Saves played songs on this Mac. Turning this off stops saving new audio. Existing cached songs remain available to play or remove.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Divider().opacity(0.5)
+                        Text(cachedSongs.storageText)
+                            .font(.title2.weight(.semibold))
+                        Text("Saved audio on this Mac. View songs and remove downloads to free up space.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -182,6 +205,19 @@ struct MacSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color.innerTubeBackground)
+        .task { await cachedSongs.refresh() }
+        .sheet(isPresented: $showingCachedSongs) {
+            NavigationStack {
+                CachedSongsView(store: cachedSongs)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingCachedSongs = false }
+                        }
+                    }
+            }
+            .preferredColorScheme(.dark)
+            .frame(minWidth: 580, minHeight: 540)
+        }
         .sheet(isPresented: $showingEqualizer) {
             EqualizerView()
                 .preferredColorScheme(.dark)

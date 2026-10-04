@@ -3,14 +3,10 @@ import SwiftUI
 struct MacSearchView: View {
     @EnvironmentObject private var youtube: YouTubeService
     @EnvironmentObject private var searchHistory: MacSearchHistoryStore
+    @EnvironmentObject private var player: PlayerStore
+    @EnvironmentObject private var library: LibraryStore
+    @StateObject private var catalog = CatalogSearchStore()
     @State private var query = ""
-    @State private var results = MusicSearchResults.empty
-    @State private var submittedQuery = ""
-    @State private var isSearching = false
-    @State private var errorMessage: String?
-    @State private var requestID = UUID()
-    @State private var searchTask: Task<Void, Never>?
-    @State private var selectedCategory: SearchResultCategory = .songs
     @State private var suggestedQueries: [String] = []
     @State private var suggestionRequestID = UUID()
     @State private var suggestionTask: Task<Void, Never>?
@@ -26,25 +22,15 @@ struct MacSearchView: View {
 
     var body: some View {
         Group {
-            if isSearching {
-                searchingState
-            } else if let errorMessage {
-                errorState(errorMessage)
-            } else if results.isEmpty, !submittedQuery.isEmpty {
-                ContentUnavailableView(
-                    "No Results",
-                    systemImage: "magnifyingglass",
-                    description: Text("Try another song, artist, playlist, or spelling.")
-                )
-            } else if results.isEmpty {
-                discoveryLanding
-            } else {
+            if catalog.hasSubmittedQuery {
                 searchResults
+            } else {
+                discoveryLanding
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.innerTubeBackground)
-        .searchable(text: $query, prompt: "Songs, artists, and playlists")
+        .searchable(text: $query, prompt: "Songs, artists, albums, and playlists")
         .searchSuggestions {
             ForEach(matchingHistoryQueries, id: \.self) { term in
                 searchSuggestionRow(term, systemImage: "clock")
@@ -58,35 +44,9 @@ struct MacSearchView: View {
             handleQueryChange(newValue)
         }
         .onDisappear {
-            searchTask?.cancel()
-            searchTask = nil
+            // Opening a detail view must not discard the submitted results or
+            // cancel the category requests that are still filling them in.
             cancelSuggestions()
-            if isSearching {
-                requestID = UUID()
-                isSearching = false
-            }
-        }
-    }
-
-    private var searchingState: some View {
-        VStack(spacing: 13) {
-            ProgressView()
-                .controlSize(.large)
-                .tint(.innerTubeAccent)
-            Text("Searching YouTube Music…")
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func errorState(_ message: String) -> some View {
-        ContentUnavailableView {
-            Label("Search Unavailable", systemImage: "wifi.exclamationmark")
-        } description: {
-            Text(message)
-        } actions: {
-            Button("Try Again", action: search)
-                .buttonStyle(.borderedProminent)
-                .tint(.innerTubeAccent)
         }
     }
 
@@ -152,7 +112,7 @@ struct MacSearchView: View {
                 Text("Every song.\nOne simple player.")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Find artists and tracks, then play them without leaving the app.")
+                Text("Find songs, artists, albums, and playlists without leaving the app.")
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.78))
             }
@@ -186,83 +146,437 @@ struct MacSearchView: View {
     }
 
     private var searchResults: some View {
-        VStack(spacing: 0) {
-            Picker("Search result type", selection: $selectedCategory) {
-                ForEach(SearchResultCategory.allCases) { category in
-                    Text(category.rawValue).tag(category)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 520)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-
-            if selectedCategory.isEmpty(in: results) {
+        ScrollViewReader { scroll in
+            VStack(spacing: 0) {
+                categoryFilters
                 Divider().opacity(0.45)
-                ContentUnavailableView(
-                    emptyCategoryTitle,
-                    systemImage: emptyCategoryIcon,
-                    description: Text("Try a different search or choose another result type.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List {
-                    if selectedCategory.includesArtists, !results.artists.isEmpty {
-                        Section("Artists") {
-                            ForEach(results.artists) { artist in
-                                NavigationLink {
-                                    MacArtistView(artist: artist)
-                                } label: {
-                                    MacArtistSearchRow(artist: artist)
-                                }
-                                .listRowBackground(Color.clear)
-                            }
-                        }
-                    }
 
-                    if selectedCategory.includesPlaylists, !results.playlists.isEmpty {
-                        Section("Playlists") {
-                            ForEach(results.playlists) { playlist in
-                                NavigationLink {
-                                    MacPlaylistView(playlist: playlist)
-                                } label: {
-                                    MacPlaylistSearchRow(playlist: playlist)
-                                }
-                                .listRowBackground(Color.clear)
-                            }
-                        }
-                    }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 28) {
+                        Text("Results for “\(catalog.submittedQuery)”")
+                            .font(.title2.weight(.bold))
+                            .textSelection(.enabled)
+                            .id("search-results-top")
 
-                    if selectedCategory.includesSongs, !results.tracks.isEmpty {
-                        Section("Songs") {
-                            ForEach(results.tracks) { track in
-                                MacTrackRow(track: track)
-                                    .listRowBackground(Color.clear)
-                            }
+                        correctionNotice
+
+                        if catalog.selectedCategory == .all {
+                            overviewResults
+                        } else {
+                            categoryResults(catalog.selectedCategory, isOverview: false)
                         }
                     }
+                    .frame(maxWidth: 1040, alignment: .leading)
+                    .padding(30)
+                    .frame(maxWidth: .infinity)
                 }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .contentMargins(.horizontal, 22, for: .scrollContent)
-                .contentMargins(.bottom, 28, for: .scrollContent)
+                .onChange(of: catalog.selectedCategory) { _, _ in
+                    scroll.scrollTo("search-results-top", anchor: .top)
+                }
+                .onChange(of: catalog.submittedQuery) { _, _ in
+                    scroll.scrollTo("search-results-top", anchor: .top)
+                }
             }
         }
     }
 
-    private var emptyCategoryTitle: String {
-        switch selectedCategory {
-        case .songs: "No Songs"
-        case .artists: "No Artists"
-        case .playlists: "No Playlists"
+    private var categoryFilters: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(CatalogSearchCategory.allCases, id: \.self) { category in
+                    Button {
+                        catalog.selectedCategory = category
+                    } label: {
+                        Text(category.title)
+                            .font(.body.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .foregroundStyle(
+                                catalog.selectedCategory == category
+                                    ? Color.innerTubeBackground : Color.primary
+                            )
+                            .background(
+                                catalog.selectedCategory == category
+                                    ? Color.innerTubeAccent : Color.white.opacity(0.075),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(category.title) search results")
+                    .accessibilityAddTraits(catalog.selectedCategory == category ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 30)
+            .padding(.vertical, 13)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Search result types")
+    }
+
+    @ViewBuilder private var correctionNotice: some View {
+        if let correction = catalog.correction {
+            HStack(spacing: 8) {
+                Image(systemName: "text.magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                switch correction.kind {
+                case .suggested:
+                    Text("Did you mean")
+                        .foregroundStyle(.secondary)
+                    Button(correction.query) {
+                        selectSuggestion(correction.query)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityLabel("Search for \(correction.query)")
+                case .automatic:
+                    Text("Showing results for “\(correction.query)”")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
         }
     }
 
-    private var emptyCategoryIcon: String {
-        switch selectedCategory {
-        case .songs: "music.note"
-        case .artists: "person.2"
-        case .playlists: "music.note.list"
+    @ViewBuilder private var overviewResults: some View {
+        if catalog.allFailed {
+            ContentUnavailableView {
+                Label("Search Unavailable", systemImage: "wifi.exclamationmark")
+            } description: {
+                Text("The search results could not be loaded. Please try again.")
+            } actions: {
+                Button("Try Again") {
+                    catalog.submit(catalog.submittedQuery, using: youtube)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.innerTubeAccent)
+            }
+            .frame(maxWidth: .infinity, minHeight: 260)
+        } else if catalog.isCompletelyEmpty {
+            ContentUnavailableView(
+                "No Results",
+                systemImage: "magnifyingglass",
+                description: Text("Try another song, artist, album, playlist, or spelling.")
+            )
+            .frame(maxWidth: .infinity, minHeight: 260)
+        } else {
+            if let match = catalog.bestMatch {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Best Match")
+                        .font(.title2.weight(.bold))
+                    bestMatchCard(match)
+                }
+            } else if catalog.state(for: .all).status == .loading {
+                ProgressView("Finding the best match…").tint(.innerTubeAccent)
+            }
+            if catalog.state(for: .all).status == .failed {
+                categoryStatus(.all, hasResults: false)
+            }
+
+            ForEach(CatalogSearchCategory.contentCategories) { category in
+                categoryResults(category, isOverview: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bestMatchCard(_ match: CatalogSearchMatch) -> some View {
+        switch match {
+        case .song(let track):
+            Button {
+                player.play(track, in: catalog.results(for: .songs).tracks)
+            } label: {
+                bestMatchLabel(match)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Plays song")
+            .contextMenu {
+                Button("Play Now", systemImage: "play.fill") {
+                    player.play(track, in: catalog.results(for: .songs).tracks)
+                }
+                Button("Add to Queue", systemImage: "text.badge.plus") {
+                    player.addToQueue(track)
+                }
+                Button(
+                    library.contains(track) ? "Remove from Library" : "Add to Library",
+                    systemImage: library.contains(track) ? "heart.slash" : "heart"
+                ) {
+                    library.toggle(track)
+                }
+            }
+        case .artist(let artist):
+            NavigationLink {
+                MacArtistView(artist: artist)
+            } label: {
+                bestMatchLabel(match)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens artist details")
+        case .album(let album):
+            NavigationLink {
+                MacAlbumView(release: album)
+            } label: {
+                bestMatchLabel(match)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens album details")
+        case .playlist(let playlist):
+            NavigationLink {
+                MacPlaylistView(playlist: playlist)
+            } label: {
+                bestMatchLabel(match)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens playlist details")
+        }
+    }
+
+    private func bestMatchLabel(_ match: CatalogSearchMatch) -> some View {
+        HStack(spacing: 20) {
+            ArtworkView(
+                url: match.largeArtwork,
+                cornerRadius: match.category == .artists ? 48 : 13
+            )
+            .frame(width: 96, height: 96)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text(match.typeTitle.uppercased())
+                    .font(.caption.weight(.bold))
+                    .tracking(1)
+                    .foregroundStyle(Color.innerTubeAccent)
+                Text(match.title)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                if !match.subtitle.isEmpty {
+                    Text(match.subtitle)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 12)
+            Image(systemName: match.category == .songs ? "play.fill" : "chevron.right")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Color.innerTubeAccent)
+                .accessibilityHidden(true)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.innerTubeAccent.opacity(0.2), lineWidth: 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func categoryResults(_ category: CatalogSearchCategory, isOverview: Bool) -> some View {
+        let state = catalog.state(for: category)
+        let page = catalog.results(for: category, overview: isOverview)
+        let hasResults = resultCount(category, in: page) > 0
+
+        if !isOverview || hasResults || state.status != .loaded {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(category.title)
+                        .font(.title2.weight(.bold))
+                    Spacer()
+                    if isOverview, hasResults {
+                        Button("See All") {
+                            catalog.selectedCategory = category
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityLabel("See all \(category.title.lowercased())")
+                    }
+                }
+
+                categoryStatus(category, hasResults: hasResults)
+
+                if hasResults {
+                    categoryItems(category, page: page, isOverview: isOverview)
+                } else if state.status == .loaded, !isOverview {
+                    ContentUnavailableView(
+                        "No \(category.title)",
+                        systemImage: category.systemImage,
+                        description: Text("Try a different search or choose another result type.")
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                }
+
+                if !isOverview, state.status != .loading {
+                    paginationControls(category)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func categoryStatus(_ category: CatalogSearchCategory, hasResults: Bool) -> some View {
+        let state = catalog.state(for: category)
+        let categoryName = category == .all ? "top results" : category.title.lowercased()
+        switch state.status {
+        case .idle, .loading:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Searching \(category.title.lowercased())…")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 10)
+        case .failed:
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Couldn’t load \(categoryName)")
+                        .font(.body.weight(.semibold))
+                    Text(state.errorMessage ?? "Please try again.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if hasResults {
+                        Text("Showing available previews.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button("Retry") { catalog.retry(category) }
+                    .accessibilityLabel("Retry \(category.title.lowercased()) search")
+            }
+            .padding(14)
+            .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+        case .loaded:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func categoryItems(
+        _ category: CatalogSearchCategory,
+        page: CatalogSearchPage,
+        isOverview: Bool
+    ) -> some View {
+        switch category {
+        case .artists:
+            LazyVStack(spacing: 4) {
+                ForEach(Array(page.artists.prefix(isOverview ? 2 : page.artists.count))) { artist in
+                    NavigationLink {
+                        MacArtistView(artist: artist)
+                    } label: {
+                        MacArtistSearchRow(artist: artist)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        case .songs:
+            LazyVStack(spacing: 2) {
+                ForEach(Array(page.tracks.prefix(isOverview ? 3 : page.tracks.count))) { track in
+                    MacTrackRow(track: track, context: page.tracks)
+                        .focusable()
+                        .onKeyPress(.return) {
+                            player.play(track, in: page.tracks)
+                            return .handled
+                        }
+                        .help("Double-click or press Return to play")
+                }
+            }
+        case .albums:
+            LazyVGrid(columns: coverColumns, alignment: .leading, spacing: 22) {
+                ForEach(Array(page.albums.prefix(isOverview ? 6 : page.albums.count))) { album in
+                    NavigationLink {
+                        MacAlbumView(release: album)
+                    } label: {
+                        MacSearchCoverCard(
+                            title: album.title,
+                            subtitle: album.artist ?? album.subtitle,
+                            detail: album.year.map { "Album · \($0)" } ?? "Album",
+                            artwork: album.largeArtwork
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens album details")
+                }
+            }
+        case .playlists:
+            LazyVGrid(columns: coverColumns, alignment: .leading, spacing: 22) {
+                ForEach(Array(page.playlists.prefix(isOverview ? 6 : page.playlists.count))) { playlist in
+                    NavigationLink {
+                        MacPlaylistView(playlist: playlist)
+                    } label: {
+                        MacSearchCoverCard(
+                            title: playlist.title,
+                            subtitle: playlist.subtitle,
+                            detail: "Playlist",
+                            artwork: playlist.largeArtwork
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens playlist details")
+                }
+            }
+        case .all:
+            EmptyView()
+        }
+    }
+
+    private var coverColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: 152, maximum: 220), spacing: 18, alignment: .top)]
+    }
+
+    @ViewBuilder
+    private func paginationControls(_ category: CatalogSearchCategory) -> some View {
+        let state = catalog.state(for: category)
+        if state.isLoadingMore {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Loading more \(category.title.lowercased())…")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        } else if state.cursorExpired {
+            paginationMessage("More results have expired. Refresh this category to continue.") {
+                Button("Refresh \(category.title)") { catalog.retry(category) }
+            }
+        } else if let message = state.paginationError {
+            paginationMessage(message) {
+                Button("Try Again") { catalog.loadMore(category) }
+                    .accessibilityLabel("Try loading more \(category.title.lowercased()) again")
+            }
+        } else if state.page?.hasMore == true {
+            Button("Load More") { catalog.loadMore(category) }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Load more \(category.title.lowercased())")
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+        }
+    }
+
+    private func paginationMessage<Actions: View>(
+        _ message: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(spacing: 10) {
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            actions()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+    }
+
+    private func resultCount(_ category: CatalogSearchCategory, in page: CatalogSearchPage) -> Int {
+        switch category {
+        case .all: page.tracks.count + page.artists.count + page.albums.count + page.playlists.count
+        case .songs: page.tracks.count
+        case .artists: page.artists.count
+        case .albums: page.albums.count
+        case .playlists: page.playlists.count
         }
     }
 
@@ -283,45 +597,8 @@ struct MacSearchView: View {
         }
 
         cancelSuggestions()
-        searchTask?.cancel()
-        let currentRequestID = UUID()
-        requestID = currentRequestID
-        submittedQuery = term
         searchHistory.record(term)
-        isSearching = true
-        errorMessage = nil
-        results = .empty
-
-        searchTask = Task {
-            do {
-                let matches = try await youtube.search(term)
-                try Task.checkCancellation()
-                guard requestID == currentRequestID,
-                      query.trimmingCharacters(in: .whitespacesAndNewlines) == term else {
-                    return
-                }
-                results = matches
-            } catch is CancellationError {
-                guard requestID == currentRequestID else { return }
-                isSearching = false
-                searchTask = nil
-                return
-            } catch {
-                guard requestID == currentRequestID else { return }
-                AppErrorReporter.record(
-                    error,
-                    source: "MacSearchView.search",
-                    message: "Music search failed",
-                    details: "Query length: \(term.count)"
-                )
-                errorMessage = error.localizedDescription
-                results = .empty
-            }
-
-            guard requestID == currentRequestID else { return }
-            isSearching = false
-            searchTask = nil
-        }
+        catalog.submit(term, using: youtube)
     }
 
     private func handleQueryChange(_ newValue: String) {
@@ -339,7 +616,7 @@ struct MacSearchView: View {
 
     private var matchingHistoryQueries: [String] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term.isEmpty || term != submittedQuery else { return [] }
+        guard term.isEmpty || term != catalog.submittedQuery else { return [] }
         return searchHistory.matchingEntries(for: term)
     }
 
@@ -385,7 +662,7 @@ struct MacSearchView: View {
     private func requestSuggestions(for value: String) {
         cancelSuggestions()
         let term = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term.count >= 2, term != submittedQuery else { return }
+        guard term.count >= 2, term != catalog.submittedQuery else { return }
 
         let currentRequestID = UUID()
         suggestionRequestID = currentRequestID
@@ -396,7 +673,7 @@ struct MacSearchView: View {
                 try Task.checkCancellation()
                 guard suggestionRequestID == currentRequestID,
                       query.trimmingCharacters(in: .whitespacesAndNewlines) == term,
-                      submittedQuery != term else { return }
+                      catalog.submittedQuery != term else { return }
                 suggestedQueries = matches
             } catch is CancellationError {
             } catch {
@@ -418,25 +695,13 @@ struct MacSearchView: View {
 
     private func invalidateResultsIfNeeded(for newValue: String) {
         let term = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term != submittedQuery else { return }
-        searchTask?.cancel()
-        searchTask = nil
-        requestID = UUID()
-        submittedQuery = ""
-        results = .empty
-        errorMessage = nil
-        isSearching = false
+        guard term != catalog.submittedQuery else { return }
+        catalog.clear()
     }
 
     private func clearSearch() {
-        searchTask?.cancel()
-        searchTask = nil
         cancelSuggestions()
-        requestID = UUID()
-        submittedQuery = ""
-        results = .empty
-        errorMessage = nil
-        isSearching = false
+        catalog.clear()
     }
 }
 
@@ -470,36 +735,34 @@ private struct MacArtistSearchRow: View {
     }
 }
 
-private struct MacPlaylistSearchRow: View {
-    let playlist: PlaylistSummary
+private struct MacSearchCoverCard: View {
+    let title: String
+    let subtitle: String
+    let detail: String
+    let artwork: URL?
 
     var body: some View {
-        HStack(spacing: 14) {
-            ArtworkView(
-                url: playlist.largeArtwork,
-                cornerRadius: 10
-            )
-                .frame(width: 62, height: 62, alignment: .center)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        VStack(alignment: .leading, spacing: 8) {
+            ArtworkView(url: artwork, cornerRadius: 13)
+                .aspectRatio(1, contentMode: .fit)
                 .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playlist.title)
-                    .font(.body.weight(.semibold))
-                    .lineLimit(2)
-                Text(playlist.subtitle.isEmpty ? "Playlist" : playlist.subtitle)
+            Text(title)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            if !subtitle.isEmpty {
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-
-            Spacer(minLength: 8)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens playlist details")
     }
 }

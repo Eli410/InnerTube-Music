@@ -28,6 +28,8 @@ targets:
         embed: true
       - target: InnerTubeMusicLyricsWidget
         embed: true
+      - target: InnerTubeMusicShare
+        embed: true
       - framework: Vendor/DiscordSocialSDK/discord_partner_sdk.xcframework
         embed: true
       - sdk: CarPlay.framework
@@ -35,6 +37,8 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: CloudKit.framework
       - sdk: Intents.framework
+      - sdk: AppIntents.framework
+      - sdk: LinkPresentation.framework
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: WatchConnectivity.framework
@@ -62,6 +66,27 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: InnerTubeMusic/Discord/InnerTubeMusic-Bridging-Header.h
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+  InnerTubeMusicShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: InnerTubeMusicShare
+        excludes:
+          - Info.plist
+          - InnerTubeMusicShare.entitlements
+      - path: InnerTubeMusic/Shazam/ShazamRequest.swift
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEVELOPMENT_TEAM: KPAFTUKTFY
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: InnerTubeMusicShare/InnerTubeMusicShare.entitlements
+        INFOPLIST_FILE: InnerTubeMusicShare/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.eli.innertubemusic.share
+        PRODUCT_MODULE_NAME: InnerTubeMusicShare
+        PRODUCT_NAME: "InnerTube Music Share"
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
   InnerTubeMusicTV:
     type: application
     platform: tvOS
@@ -97,11 +122,15 @@ targets:
           - Info.plist
           - InnerTubeMusicMac.entitlements
       - path: InnerTubeMusic/Models/Artist.swift
+      - path: InnerTubeMusic/Models/CatalogSearch.swift
+      - path: InnerTubeMusic/Stores/CatalogSearchStore.swift
       - path: InnerTubeMusic/Audio
       - path: InnerTubeMusic/Models/EqualizerProfile.swift
       - path: InnerTubeMusic/Stores/EqualizerStore.swift
       - path: InnerTubeMusic/Services/AudioOutputDeviceProvider.swift
       - path: InnerTubeMusic/Views/EqualizerView.swift
+      - path: InnerTubeMusic/Views/CachedSongsView.swift
+      - path: InnerTubeMusic/Stores/CachedSongsStore.swift
       - path: InnerTubeMusic/Models/AutomixSelection.swift
       - path: InnerTubeMusic/Models/SyncedLyrics.swift
       - path: InnerTubeMusic/Models/Track.swift
@@ -112,6 +141,8 @@ targets:
       - path: InnerTubeMusic/Services/PlaybackHandoffModels.swift
       - path: InnerTubeMusic/Services/PlaybackHandoffStream.swift
       - path: InnerTubeMusic/Services/ProgressiveMediaResourceLoader.swift
+      - path: InnerTubeMusic/Services/PlaybackMediaCache.swift
+      - path: InnerTubeMusic/Services/PlaybackHLSCache.swift
       - path: InnerTubeMusic/Services/YouTubeService.swift
       - path: InnerTubeMusic/Stores/AppSettingsStore.swift
       - path: InnerTubeMusic/Stores/ErrorLogStore.swift

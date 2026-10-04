@@ -152,6 +152,8 @@ final class AppSettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.audioQuality, .automatic)
         XCTAssertTrue(store.volumeNormalizationEnabled)
         XCTAssertTrue(store.automixEnabled)
+        XCTAssertTrue(store.songCachingEnabled)
+        XCTAssertTrue(AppSettingsStore.storedSongCachingEnabled(defaults: defaults))
         XCTAssertTrue(store.hapticsEnabled)
         XCTAssertFalse(store.discordPresenceEnabled)
         XCTAssertNil(store.preferredChineseLyricsScript)
@@ -169,17 +171,35 @@ final class AppSettingsStoreTests: XCTestCase {
         store.audioQuality = .dataSaver
         store.volumeNormalizationEnabled = false
         store.automixEnabled = false
+        store.songCachingEnabled = false
         store.hapticsEnabled = false
         store.discordPresenceEnabled = true
         store.preferredChineseLyricsScript = .traditional
 
+        XCTAssertFalse(AppSettingsStore.storedSongCachingEnabled(defaults: defaults))
         let reloaded = AppSettingsStore(defaults: defaults)
         XCTAssertEqual(reloaded.audioQuality, .dataSaver)
         XCTAssertFalse(reloaded.volumeNormalizationEnabled)
         XCTAssertFalse(reloaded.automixEnabled)
+        XCTAssertFalse(reloaded.songCachingEnabled)
         XCTAssertFalse(reloaded.hapticsEnabled)
         XCTAssertTrue(reloaded.discordPresenceEnabled)
         XCTAssertEqual(reloaded.preferredChineseLyricsScript, .traditional)
+    }
+
+    func testSongCachingCanBeEnabledAgainAfterReloading() {
+        let suiteName = "AppSettingsStoreTests.songCaching.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppSettingsStore(defaults: defaults)
+        store.songCachingEnabled = false
+
+        let disabledStore = AppSettingsStore(defaults: defaults)
+        XCTAssertFalse(disabledStore.songCachingEnabled)
+        disabledStore.songCachingEnabled = true
+
+        XCTAssertTrue(AppSettingsStore.storedSongCachingEnabled(defaults: defaults))
+        XCTAssertTrue(AppSettingsStore(defaults: defaults).songCachingEnabled)
     }
 }
 

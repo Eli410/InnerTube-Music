@@ -64,6 +64,7 @@ struct InnerTubeMusicMacApp: App {
 
         Settings {
             MacSettingsView()
+                .environmentObject(MacAppServices.shared.library)
                 .environmentObject(MacAppServices.shared.equalizer)
                 .environmentObject(player)
                 .environmentObject(playbackHandoff)

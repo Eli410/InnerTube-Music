@@ -89,16 +89,27 @@ private enum ProgressiveMediaLoaderError: LocalizedError {
 final class PlaybackCachedMediaFile: @unchecked Sendable {
     let url: URL
     let byteCount: Int
+    private let lifetimeLock = NSLock()
+    private var removesOnDeinit: Bool
 
-    init(url: URL, byteCount: Int) {
+    init(url: URL, byteCount: Int, removesOnDeinit: Bool = true) {
         self.url = url
         self.byteCount = byteCount
+        self.removesOnDeinit = removesOnDeinit
+    }
+
+    func removeWhenUnused() {
+        lifetimeLock.withLock { removesOnDeinit = true }
     }
 
     deinit {
+        guard removesOnDeinit else { return }
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             try FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: PlaybackMediaCache.didChange, object: nil)
+            }
         } catch {
             AppErrorReporter.record(
                 error,
@@ -178,6 +189,7 @@ final class ProgressiveMediaResourceLoader: NSObject, AVAssetResourceLoaderDeleg
     private let onFirstBytes: (@Sendable (FirstByteOrigin, Int) -> Void)?
     private let onLoadingRequestEvent: (@Sendable (LoadingRequestEvent) -> Void)?
     private let reportsFailures: Bool
+    private let mediaDownload: PlaybackMediaDownload?
     private let contentType = AVFileType.m4a.rawValue
     private let delegateQueue = DispatchQueue(label: "com.eli.innertubemusic.media-resource-loader")
     private let session: URLSession
@@ -193,6 +205,7 @@ final class ProgressiveMediaResourceLoader: NSObject, AVAssetResourceLoaderDeleg
         headers: [String: String],
         contentLength: Int64,
         cachedPrefix: Data? = nil,
+        mediaDownload: PlaybackMediaDownload? = nil,
         onFirstBytes: (@Sendable (FirstByteOrigin, Int) -> Void)? = nil,
         onLoadingRequestEvent: (@Sendable (LoadingRequestEvent) -> Void)? = nil,
         reportsFailures: Bool = true
@@ -201,6 +214,7 @@ final class ProgressiveMediaResourceLoader: NSObject, AVAssetResourceLoaderDeleg
         self.headers = headers
         self.contentLength = contentLength
         self.cachedPrefix = cachedPrefix ?? Data()
+        self.mediaDownload = mediaDownload
         self.onFirstBytes = onFirstBytes
         self.onLoadingRequestEvent = onLoadingRequestEvent
         self.reportsFailures = reportsFailures
@@ -567,6 +581,9 @@ final class ProgressiveMediaResourceLoader: NSObject, AVAssetResourceLoaderDeleg
         start: Int64,
         end: Int64
     ) async throws -> (data: Data, metrics: String?) {
+        if let mediaDownload {
+            return (try await mediaDownload.data(in: start...end), "shared song cache")
+        }
         var request = URLRequest(url: sourceURL, timeoutInterval: 30)
         request.httpShouldHandleCookies = false
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }

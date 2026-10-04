@@ -1,5 +1,6 @@
 import { PlaylistPanelContinuation } from 'youtubei.js/web';
 import { trackMetadata } from './metadata.js';
+import { songRadio, radioPlaylistID } from './song-radio.js';
 
 const defaultBatchSize = 20;
 const maximumBatchSize = 50;
@@ -35,10 +36,12 @@ function playableItem(item) {
 
 function radioEndpoint(panel, seedID) {
   const items = Array.from(panel?.contents || []).map(playableItem);
-  return items.find(item => item?.video_id === seedID && item?.endpoint)?.endpoint ||
-    items.find(item =>
-      item?.endpoint?.payload?.playlistId === panel?.playlist_id
-    )?.endpoint;
+  const playlistID = radioPlaylistID(panel);
+  const radioItems = items.filter(item =>
+    playlistID && item?.endpoint?.payload?.playlistId === playlistID
+  );
+  return radioItems.find(item => item?.video_id === seedID)?.endpoint ||
+    radioItems[0]?.endpoint;
 }
 
 function continuationFromResponse(response) {
@@ -91,6 +94,7 @@ export class AutomixSessionManager {
       activeSeedIndex: -1,
       seedID: undefined,
       panel: undefined,
+      radioContext: undefined,
       trackInfoPromise: undefined,
       buffer: [],
       bufferedIDs: new Set(),
@@ -177,13 +181,22 @@ export class AutomixSessionManager {
       const index = (startIndex + offset) % session.seedIDs.length;
       const seedID = session.seedIDs[index];
       try {
-        const panel = await this.yt.music.getUpNext(seedID, true);
+        const panel = await songRadio(this.yt, seedID, {
+          checkState: this.checkState,
+          rethrowCritical: this.rethrowCritical
+        });
         this.checkState();
         if (!hasPanelData(panel)) throw new Error('YouTube Music returned an empty radio');
 
         session.activeSeedIndex = index;
         session.seedID = seedID;
         session.panel = panel;
+        const endpointPayload = radioEndpoint(panel, seedID)?.payload || {};
+        session.radioContext = {
+          ...endpointPayload,
+          videoId: endpointPayload.videoId || seedID,
+          playlistId: radioPlaylistID(panel)
+        };
         session.buffer = [];
         session.bufferedIDs.clear();
         session.continuationDepth = didRestart ? priorContinuationDepth + 1 : 0;
@@ -291,6 +304,7 @@ export class AutomixSessionManager {
     if (!nextPanel) {
       try {
         const response = await this.yt.actions.execute('/next', {
+          ...session.radioContext,
           client: 'YTMUSIC',
           continuation,
           parse: true

@@ -12,6 +12,8 @@ struct TrackArtistCredit: Codable, Hashable {
 }
 
 struct Track: Identifiable, Codable, Hashable {
+    enum MediaType: String, Codable { case song, video }
+
     let id: String
     let title: String
     let artist: String
@@ -22,6 +24,7 @@ struct Track: Identifiable, Codable, Hashable {
     let albumID: String?
     let albumName: String?
     let viewCount: Int64?
+    let mediaType: MediaType?
 
     init(
         id: String,
@@ -33,7 +36,8 @@ struct Track: Identifiable, Codable, Hashable {
         artistCredits: [TrackArtistCredit]? = nil,
         albumID: String? = nil,
         albumName: String? = nil,
-        viewCount: Int64? = nil
+        viewCount: Int64? = nil,
+        mediaType: MediaType? = nil
     ) {
         self.id = id
         self.title = title
@@ -45,6 +49,7 @@ struct Track: Identifiable, Codable, Hashable {
         self.albumID = albumID
         self.albumName = albumName
         self.viewCount = viewCount
+        self.mediaType = mediaType
     }
 
     var artwork: URL? { URL(string: artworkURL) }

@@ -8,6 +8,7 @@ struct SettingsView: View {
     @EnvironmentObject private var discordPresence: DiscordPresenceStore
     @EnvironmentObject private var equalizer: EqualizerStore
     @State private var showingEqualizer = false
+    @StateObject private var cachedSongs = CachedSongsStore()
 
     var body: some View {
         NavigationStack {
@@ -50,11 +51,40 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Cache Songs", isOn: $settings.songCachingEnabled)
+
+                    NavigationLink {
+                        CachedSongsView(store: cachedSongs)
+                    } label: {
+                        HStack {
+                            Label("Cached Songs", systemImage: "internaldrive")
+                            Spacer()
+                            Text(cachedSongs.storageText)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Storage")
+                } footer: {
+                    Text("Saves played songs on this device. Turning this off stops saving new audio. Existing cached songs remain available to play or remove.")
+                }
+
+                Section {
                     Toggle("Haptic Feedback", isOn: $settings.hapticsEnabled)
                 } header: {
                     Text("Experience")
                 } footer: {
                     Text("Controls taps and playback success or error feedback.")
+                }
+
+                Section {
+                    NavigationLink {
+                        ShazamSetupView()
+                    } label: {
+                        Label("Play songs from Shazam", systemImage: "waveform")
+                    }
+                } header: {
+                    Text("Integrations")
                 }
 
                 Section {
@@ -171,6 +201,7 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Color.innerTubeBackground)
             .navigationTitle("Settings")
+            .task { await cachedSongs.refresh() }
             .sheet(isPresented: $showingEqualizer) {
                 EqualizerView()
             }

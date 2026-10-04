@@ -20,6 +20,7 @@ struct RootView: View {
     @State private var isSearchKeyboardVisible = false
     @State private var selectedTab: AppTab = .home
     @State private var wasBackgrounded = false
+    @StateObject private var shazam = ShazamRouter.shared
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -52,8 +53,19 @@ struct RootView: View {
             .allowsHitTesting(!isSearchKeyboardVisible)
             .accessibilityHidden(isSearchKeyboardVisible)
         }
-        .sheet(isPresented: $showingPlayer) {
-            if let remoteSummary = displayedRemoteSummary {
+        .sheet(isPresented: Binding(
+            get: { showingPlayer || shazam.request != nil },
+            set: { isPresented in
+                if !isPresented {
+                    showingPlayer = false
+                    shazam.request = nil
+                }
+            }
+        ), onDismiss: shazam.didDismiss) {
+            if let request = shazam.request {
+                ShazamSearchView(request: request)
+                    .id(request.id)
+            } else if let remoteSummary = displayedRemoteSummary {
                 PlayerView(
                     presentationID: presentationID,
                     progress: playbackHandoff.remoteProgress,
@@ -65,6 +77,13 @@ struct RootView: View {
                     presentationID: presentationID,
                     progress: player.progress
                 )
+            }
+        }
+        .onChange(of: shazam.request?.id) { _, id in
+            if id != nil {
+                showingPlayer = false
+                showingQueue = false
+                isSearchKeyboardVisible = false
             }
         }
         .alert("Playback Error", isPresented: Binding(
@@ -84,6 +103,7 @@ struct RootView: View {
             Text(playbackHandoff.transferError ?? "Unable to move playback.")
         }
         .onAppear {
+            shazam.receiveSharedSong()
             player.setPresentationActive(
                 scenePhase == .active,
                 for: presentationID
@@ -108,7 +128,8 @@ struct RootView: View {
                 wasBackgrounded = false
                 // System Now Playing surfaces don't identify themselves when
                 // they foreground the app, so use the scene transition.
-                openNowPlaying()
+                shazam.receiveSharedSong()
+                if shazam.request == nil { openNowPlaying() }
             }
         }
         .onChange(of: showingPlayer) { _, isVisible in

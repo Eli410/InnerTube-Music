@@ -3,6 +3,18 @@ import UIKit
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard identifier == PlaybackHLSCache.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        PlaybackHLSCache.shared.handleBackgroundEvents(completion: completionHandler)
+    }
+
     private static let mediaSearchDeadlineNanoseconds: UInt64 = 20_000_000_000
     private static let playbackStartupGracePeriodNanoseconds: UInt64 = 25_000_000_000
     private static let playbackStartupPollIntervalNanoseconds: UInt64 = 250_000_000

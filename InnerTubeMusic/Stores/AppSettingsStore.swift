@@ -57,6 +57,7 @@ final class AppSettingsStore: ObservableObject {
         static let volumeNormalizationEnabled =
             "com.eli.innertubemusic.settings.volumeNormalizationEnabled"
         static let automixEnabled = "com.eli.innertubemusic.settings.automixEnabled"
+        static let songCachingEnabled = "com.eli.innertubemusic.settings.songCachingEnabled"
         static let hapticsEnabled = "com.eli.innertubemusic.settings.hapticsEnabled"
         static let discordPresenceEnabled = "com.eli.innertubemusic.settings.discordPresenceEnabled"
         static let preferredChineseLyricsScript =
@@ -84,6 +85,13 @@ final class AppSettingsStore: ObservableObject {
         didSet {
             guard automixEnabled != oldValue else { return }
             defaults.set(automixEnabled, forKey: Key.automixEnabled)
+        }
+    }
+
+    @Published var songCachingEnabled: Bool {
+        didSet {
+            guard songCachingEnabled != oldValue else { return }
+            defaults.set(songCachingEnabled, forKey: Key.songCachingEnabled)
         }
     }
 
@@ -118,6 +126,10 @@ final class AppSettingsStore: ObservableObject {
 
     private let defaults: UserDefaults
 
+    nonisolated static func storedSongCachingEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: Key.songCachingEnabled) as? Bool ?? true
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         audioQuality = defaults.string(forKey: Key.audioQuality)
@@ -125,6 +137,7 @@ final class AppSettingsStore: ObservableObject {
         volumeNormalizationEnabled = defaults
             .object(forKey: Key.volumeNormalizationEnabled) as? Bool ?? true
         automixEnabled = defaults.object(forKey: Key.automixEnabled) as? Bool ?? true
+        songCachingEnabled = Self.storedSongCachingEnabled(defaults: defaults)
         hapticsEnabled = defaults.object(forKey: Key.hapticsEnabled) as? Bool ?? true
         discordPresenceEnabled =
             defaults.object(forKey: Key.discordPresenceEnabled) as? Bool ?? false

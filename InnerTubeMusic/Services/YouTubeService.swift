@@ -5,6 +5,7 @@ import WebKit
 enum YouTubeServiceError: LocalizedError {
     case bridgeUnavailable
     case invalidResponse
+    case searchCursorExpired
     case videoUnavailable(String)
     case message(String)
 
@@ -12,6 +13,7 @@ enum YouTubeServiceError: LocalizedError {
         switch self {
         case .bridgeUnavailable: "The on-device YouTube service did not start."
         case .invalidResponse: "YouTube returned an unexpected response."
+        case .searchCursorExpired: "These search results have expired. Refresh this category to load more."
         case .videoUnavailable(let message): message
         case .message(let message): message
         }
@@ -26,7 +28,7 @@ struct AutomixSessionPage: Decodable {
 }
 
 @MainActor
-final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
+final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate, CatalogSearchLoading {
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.eli.innertubemusic",
         category: "YouTubeBridge"
@@ -84,6 +86,25 @@ final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
         let value = try await invoke("searchSuggestions", payload: ["query": term])
         let data = try JSONSerialization.data(withJSONObject: value)
         return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    func searchCatalog(
+        query: String,
+        category: CatalogSearchCategory,
+        cursor: String? = nil
+    ) async throws -> CatalogSearchPage {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return CatalogSearchPage(category: category) }
+        var payload: [String: Any] = ["query": term, "category": category.rawValue]
+        if let cursor { payload["cursor"] = cursor }
+        do {
+            let value = try await invoke("searchCatalog", payload: payload)
+            let data = try JSONSerialization.data(withJSONObject: value)
+            return try JSONDecoder().decode(CatalogSearchPage.self, from: data)
+        } catch is BridgeRestartedError where cursor != nil {
+            // Continuations belong to their bridge session and cannot survive a restart.
+            throw YouTubeServiceError.searchCursorExpired
+        }
     }
 
     func artistDetails(for artistID: String, fallbackSubtitle: String = "") async throws -> ArtistDetail {
@@ -496,10 +517,12 @@ final class YouTubeService: NSObject, ObservableObject, WKNavigationDelegate {
         guard let id = message["id"] as? String, callbacks[id] != nil else { return }
         if let error = message["error"] as? String {
             AppErrorReporter.record(message: error, source: "YouTube Bridge")
-            let serviceError: YouTubeServiceError = message["errorCode"] as? String
-                == "video_unavailable"
-                ? .videoUnavailable(error)
-                : .message(error)
+            let serviceError: YouTubeServiceError
+            switch message["errorCode"] as? String {
+            case "video_unavailable": serviceError = .videoUnavailable(error)
+            case "search_cursor_expired": serviceError = .searchCursorExpired
+            default: serviceError = .message(error)
+            }
             finishCallback(id, with: .failure(serviceError))
         } else if let value = message["value"] {
             finishCallback(id, with: .success(value))

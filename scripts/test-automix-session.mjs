@@ -1,4 +1,6 @@
 import { AutomixSessionManager } from '../WebBridge/automix-session.js';
+import { songRadio } from '../WebBridge/song-radio.js';
+import { Parser, YTNodes } from 'youtubei.js/web';
 
 function item(id, playlistID = 'RDAM-fixture') {
   return {
@@ -18,6 +20,17 @@ function panel(ids, continuation, playlistID = 'RDAM-fixture') {
   };
 }
 
+function radioResponse(value) {
+  return {
+    contents_memo: {
+      getType(type) {
+        if (type !== YTNodes.PlaylistPanel) throw new Error('Expected parsed PlaylistPanel lookup');
+        return [value];
+      }
+    }
+  };
+}
+
 function manager(yt, suffix = 'fixture', options = {}) {
   return new AutomixSessionManager(yt, {
     makeSessionID: () => `session-${suffix}`,
@@ -31,7 +44,7 @@ function manager(yt, suffix = 'fixture', options = {}) {
   const typedContinuation = panel(['typed-1', 'typed-2'], null);
   const yt = {
     music: {
-      getUpNext: async () => panel(['seed-a', 'first', 'second', 'excluded'], 'typed-token'),
+      getUpNext: async () => { throw new Error('Generic Up next should not run'); },
       getInfo: async endpoint => {
         boundEndpoint = endpoint;
         return {
@@ -44,7 +57,10 @@ function manager(yt, suffix = 'fixture', options = {}) {
       }
     },
     actions: {
-      execute: async () => { throw new Error('Raw continuation should not run'); }
+      execute: async (_, payload) => {
+        if (payload.continuation) throw new Error('Raw continuation should not run');
+        return radioResponse(panel(['seed-a', 'first', 'second', 'excluded'], 'typed-token'));
+      }
     }
   };
   const sessions = manager(yt, 'typed');
@@ -88,9 +104,13 @@ function manager(yt, suffix = 'fixture', options = {}) {
     },
     actions: {
       execute: async (endpoint, payload) => {
+        if (!payload.continuation) {
+          return radioResponse(panel(['seed-b', 'initial'], 'raw-token', 'RDAM-raw'));
+        }
         rawCalls += 1;
         if (endpoint !== '/next' || payload.continuation !== 'raw-token' ||
-            payload.client !== 'YTMUSIC' || payload.parse !== true) {
+            payload.client !== 'YTMUSIC' || payload.parse !== true ||
+            payload.videoId !== 'seed-b' || payload.playlistId !== 'RDAM-raw') {
           throw new Error(`Unexpected raw continuation payload: ${JSON.stringify(payload)}`);
         }
         return { continuation_contents: rawPanel };
@@ -125,7 +145,10 @@ function manager(yt, suffix = 'fixture', options = {}) {
       })
     },
     actions: {
-      execute: async () => { throw new Error('Raw continuation failed'); }
+      execute: async (_, payload) => {
+        if (payload.continuation) throw new Error('Raw continuation failed');
+        return radioResponse(await yt.music.getUpNext(payload.videoId));
+      }
     }
   };
   const sessions = manager(yt, 'restart');
@@ -165,6 +188,141 @@ function manager(yt, suffix = 'fixture', options = {}) {
     expired = error.message.includes('expired');
   }
   if (!expired) throw new Error('Expired Automix sessions were not rejected');
+}
+
+{
+  // Parse an actual renderer shape to catch changes in the library's memo or
+  // PlaylistPanel parser, rather than only testing duck-typed panel fixtures.
+  const radioID = 'RDAMVMsong-seed';
+  const rawVideo = id => ({
+    playlistPanelVideoRenderer: {
+      videoId: id,
+      title: { simpleText: id },
+      shortBylineText: { simpleText: 'Artist' },
+      longBylineText: { runs: [{ text: 'Artist' }] },
+      lengthText: { simpleText: '3:00' },
+      thumbnail: { thumbnails: [] },
+      navigationEndpoint: { watchEndpoint: { videoId: id, playlistId: radioID } }
+    }
+  });
+  const parsed = Parser.parseResponse({
+    contents: {
+      singleColumnMusicWatchNextResultsRenderer: {
+        tabbedRenderer: {
+          watchNextTabbedResultsRenderer: {
+            tabs: [{
+              tabRenderer: {
+                title: 'Up next',
+                selected: true,
+                content: {
+                  musicQueueRenderer: {
+                    content: {
+                      playlistPanelRenderer: {
+                        playlistId: radioID,
+                        contents: [rawVideo('song-seed'), rawVideo('related-song')],
+                        continuations: [{ nextRadioContinuationData: { continuation: 'radio-next' } }]
+                      }
+                    }
+                  }
+                }
+              }
+            }]
+          }
+        }
+      }
+    }
+  });
+  let upNextCalls = 0;
+  const yt = {
+    music: {
+      getUpNext: async () => {
+        upNextCalls += 1;
+        return panel(['song-seed', 'same-artist-album-track'], null, 'OLAK-album');
+      }
+    },
+    actions: {
+      execute: async (endpoint, payload) => {
+        if (endpoint !== '/next' || payload.videoId !== 'song-seed' ||
+            payload.playlistId !== radioID || payload.params !== 'wAEB' ||
+            payload.enablePersistentPlaylistPanel !== true || payload.isAudioOnly !== true ||
+            payload.tunerSettingValue !== 'AUTOMIX_SETTING_NORMAL' ||
+            payload.client !== 'YTMUSIC' || payload.parse !== true) {
+          throw new Error(`Missing explicit song-radio context: ${JSON.stringify(payload)}`);
+        }
+        return parsed;
+      }
+    }
+  };
+  const result = await songRadio(yt, 'song-seed');
+  if (!(result instanceof YTNodes.PlaylistPanel) || result.playlist_id !== radioID ||
+      result.continuation !== 'radio-next' ||
+      result.contents.map(row => row.video_id).join(',') !== 'song-seed,related-song' ||
+      upNextCalls !== 0) {
+    throw new Error('Explicit song radio fell back to the populated album queue');
+  }
+}
+
+{
+  for (const directFailure of ['network', 'missing-panel', 'non-radio']) {
+    let fallbackCalls = 0;
+    const fallbackPanel = panel(['fallback-seed', 'fallback-related'], 'fallback-next', 'RDAM-fallback');
+    const yt = {
+      actions: {
+        execute: async () => {
+          if (directFailure === 'network') throw new Error('Explicit radio temporarily unavailable');
+          if (directFailure === 'missing-panel') return {};
+          return radioResponse(panel(['fallback-seed', 'album-track'], null, 'OLAK-album'));
+        }
+      },
+      music: {
+        getUpNext: async (seedID, automix) => {
+          fallbackCalls += 1;
+          if (seedID !== 'fallback-seed' || automix !== true) {
+            throw new Error('Compatibility fallback lost Automix context');
+          }
+          return fallbackPanel;
+        }
+      }
+    };
+    const result = await songRadio(yt, 'fallback-seed');
+    if (result !== fallbackPanel || fallbackCalls !== 1) {
+      throw new Error(`Radio compatibility fallback failed after ${directFailure}`);
+    }
+  }
+}
+
+{
+  const yt = {
+    actions: { execute: async () => { throw new Error('Explicit radio unavailable'); } },
+    music: { getUpNext: async () => panel(['seed', 'album-track'], 'album-next', 'OLAK-album') }
+  };
+  let rejectedAlbum = false;
+  try {
+    await songRadio(yt, 'seed');
+  } catch (error) {
+    rejectedAlbum = error.message.includes('non-radio');
+  }
+  if (!rejectedAlbum) throw new Error('A populated non-radio fallback was accepted as song radio');
+}
+
+{
+  const stale = new Error('Stale session');
+  let fallbackCalls = 0;
+  const yt = {
+    actions: { execute: async () => { throw stale; } },
+    music: { getUpNext: async () => { fallbackCalls += 1; } }
+  };
+  let caught;
+  try {
+    await songRadio(yt, 'seed', {
+      rethrowCritical: error => { if (error === stale) throw error; }
+    });
+  } catch (error) {
+    caught = error;
+  }
+  if (caught !== stale || fallbackCalls !== 0) {
+    throw new Error('Critical session failure was swallowed by song-radio fallback');
+  }
 }
 
 console.log('Automix session tests passed.');

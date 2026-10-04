@@ -2,6 +2,162 @@ import XCTest
 @testable import InnerTubeMusic
 
 final class AutomixSelectionTests: XCTestCase {
+    func testSongRadioStartChoosesRelevantDifferentArtistBeforeSameArtist() {
+        let seed = track("seed", artistID: "seed-artist")
+        let sameArtist = candidate(track("same", artistID: "seed-artist"), seed: seed, rank: 2)
+        let relatedArtist = candidate(track("related", artistID: "other-artist"), seed: seed, rank: 4)
+        var session = AutomixSelectionSession(
+            intentTracks: [seed],
+            historyTracks: [seed],
+            configuration: AutomixSelectionConfiguration(agreementTarget: 1)
+        )
+
+        let result = session.select(from: [sameArtist, relatedArtist], limit: 1)
+
+        XCTAssertEqual(result.tracks.map(\.id), ["related"])
+        XCTAssertEqual(result.retainedCandidates, [sameArtist])
+    }
+
+    func testDiversityDoesNotPromoteWeakRadioTailAheadOfCloseMatch() {
+        let seed = track("seed", artistID: "seed-artist")
+        let closeMatch = candidate(track("close", artistID: "seed-artist"), seed: seed, rank: 2)
+        let weakMatch = candidate(track("weak", artistID: "other-artist"), seed: seed, rank: 30)
+        var session = AutomixSelectionSession(
+            intentTracks: [seed],
+            historyTracks: [seed],
+            configuration: AutomixSelectionConfiguration(agreementTarget: 1)
+        )
+
+        let result = session.select(
+            from: [weakMatch, closeMatch],
+            limit: 1,
+            habitSignals: AutomixHabitSignals(trackAffinity: ["weak": 1])
+        )
+
+        XCTAssertEqual(result.tracks.map(\.id), ["close"])
+        XCTAssertEqual(result.selected.first?.relaxationTier, .lastResort)
+        XCTAssertEqual(result.retainedCandidates, [weakMatch])
+    }
+
+    func testNameOnlySeedStillSpacesSameArtistWithRadioID() {
+        let seed = track("seed", artistName: "Beyoncé")
+        let sameArtist = candidate(
+            track("same", artistID: "UC-artist", artistName: "BEYONCE"), seed: seed, rank: 2
+        )
+        let alternative = candidate(track("alternative", artistID: "other"), seed: seed, rank: 4)
+        var session = AutomixSelectionSession(intentTracks: [seed], historyTracks: [seed])
+
+        XCTAssertEqual(
+            session.select(from: [sameArtist, alternative], limit: 1).tracks.map(\.id),
+            ["alternative"]
+        )
+        XCTAssertTrue(AutomixCanonicalIdentity.sharesPrimaryArtist(seed, sameArtist.track))
+        XCTAssertTrue(AutomixCanonicalIdentity.sharesPrimaryArtist(sameArtist.track, seed))
+    }
+
+    func testUnselectableArtistCannotBlockOtherQualifiedCandidates() {
+        let seed = track("seed", artistID: "seed-artist")
+        let history = (1...3).map { track("past-\($0)", artistID: "capped-artist") }
+        let capped = candidate(track("capped", artistID: "capped-artist"), seed: seed, rank: 2)
+        let alternative = candidate(track("alternative", artistID: "other"), seed: seed, rank: 20)
+        var session = AutomixSelectionSession(intentTracks: [seed], historyTracks: history)
+
+        let result = session.select(from: [capped, alternative], limit: 1)
+
+        XCTAssertEqual(result.tracks.map(\.id), ["alternative"])
+        XCTAssertEqual(result.retainedCandidates, [capped])
+    }
+
+    func testDistinctArtistIDsWithSameDisplayNameRemainDistinct() {
+        let first = track("first", artistID: "artist-1", artistName: "Echo")
+        let second = track("second", artistID: "artist-2", artistName: "Echo")
+
+        XCTAssertFalse(AutomixCanonicalIdentity.sharesPrimaryArtist(first, second))
+        XCTAssertFalse(AutomixCanonicalIdentity.sharesPrimaryArtist(
+            track("unknown-1", artistName: "Unknown Artist"),
+            track("unknown-2", artistName: "Unknown Artist")
+        ))
+    }
+
+    func testMissingPrimaryCreditIDDoesNotBorrowCollaboratorID() {
+        let collaboration = Track(
+            id: "collaboration", title: "Song", artist: "Primary & Guest",
+            artworkURL: "", duration: 180,
+            artistIDs: ["guest-id"],
+            artistCredits: [
+                TrackArtistCredit(id: nil, name: "Primary", artworkURL: nil),
+                TrackArtistCredit(id: "guest-id", name: "Guest", artworkURL: nil)
+            ]
+        )
+
+        XCTAssertTrue(AutomixCanonicalIdentity.sharesPrimaryArtist(
+            collaboration, track("primary", artistID: "primary-id", artistName: "Primary")
+        ))
+        XCTAssertFalse(AutomixCanonicalIdentity.sharesPrimaryArtist(
+            collaboration, track("guest", artistID: "guest-id", artistName: "Guest")
+        ))
+    }
+
+    func testProductionPolicyRejectsWeakTailDespiteFamiliarArtistAndPositiveHabits() {
+        let seed = track("seed", artistID: "seed-artist")
+        let weakMatch = candidate(track("weak", artistID: "seed-artist"), seed: seed, rank: 100)
+        let driftedContinuation = candidate(
+            track("drifted", artistID: "other"), seed: seed, rank: 60, depth: 1
+        )
+        var session = AutomixSelectionSession(
+            intentTracks: [seed],
+            historyTracks: [seed],
+            configuration: AutomixSelectionConfiguration(agreementTarget: 1)
+        )
+
+        let result = session.select(
+            from: [weakMatch, driftedContinuation],
+            limit: 2,
+            habitSignals: AutomixHabitSignals(trackAffinity: ["weak": 1, "drifted": 1])
+        )
+
+        XCTAssertTrue(result.tracks.isEmpty)
+        XCTAssertEqual(result.rejected.map(\.reason), [.belowQualityFloor, .belowQualityFloor])
+    }
+
+    func testArtistSpacingPersistsAcrossQueueRefills() {
+        let seed = track("seed", artistID: "seed-artist")
+        let candidates = (1...8).map { index in
+            candidate(track("song-\(index)", artistID: "artist-\(index % 4)"), seed: seed, rank: index)
+        }
+        var session = AutomixSelectionSession(intentTracks: [seed], historyTracks: [seed])
+
+        let first = session.select(from: candidates, limit: 3)
+        let second = session.select(from: first.retainedCandidates, limit: 3)
+        let combined = [seed] + first.tracks + second.tracks
+
+        XCTAssertEqual(combined.count, 7)
+        XCTAssertEqual(Set(combined.map(\.id)).count, combined.count)
+        for (left, right) in zip(combined, combined.dropFirst()) {
+            XCTAssertFalse(AutomixCanonicalIdentity.sharesPrimaryArtist(left, right))
+        }
+    }
+
+    func testProductionPolicyCanContinueAfterFullInitialRadioPage() {
+        let seed = track("seed", artistID: "seed-artist")
+        var session = AutomixSelectionSession(
+            intentTracks: [seed], historyTracks: [seed],
+            configuration: AutomixSelectionConfiguration(agreementTarget: 1)
+        )
+        let firstPage = (1...25).map { index in
+            candidate(track("song-\(index)", artistID: "artist-\(index)"), seed: seed, rank: index)
+        }
+        let continuation = (26...30).map { index in
+            candidate(
+                track("song-\(index)", artistID: "artist-\(index)"), seed: seed, rank: index, depth: 1
+            )
+        }
+
+        XCTAssertEqual(session.select(from: firstPage, limit: 25).tracks.count, 25)
+        XCTAssertEqual(session.select(from: continuation, limit: 5).tracks.count, 5)
+        XCTAssertEqual(session.intentAnchorIDs, [seed.id])
+    }
+
     func testStrictSelectionSpacesPrimaryArtistsWhenAnAlternativeExists() {
         let seed = track("seed", artistID: "seed-artist")
         let previous = track("previous", artistID: "artist-a")
@@ -214,7 +370,7 @@ final class AutomixSelectionTests: XCTestCase {
             track("deep", artistID: "artist-b"),
             seed: seed,
             rank: 1,
-            depth: 6
+            depth: 8
         )
         var nearbySession = AutomixSelectionSession(
             intentTracks: [seed],
@@ -236,7 +392,6 @@ final class AutomixSelectionTests: XCTestCase {
     func testSingleSeedQualityCannotPassOnAgreementBonusAlone() {
         let seed = track("seed", artistID: "seed-artist")
         let configuration = AutomixSelectionConfiguration(
-            minimumQuality: 0.09,
             agreementTarget: 1
         )
         let nearbyContinuation = candidate(
